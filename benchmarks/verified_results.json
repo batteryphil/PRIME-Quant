@@ -1,0 +1,57 @@
+{
+  "benchmarks": {
+    "llama3_8b_p2_primal_wave32_swar": {
+      "architecture": "Llama-3 8B (32 layers, d=4096, ffn=14336, GQA 32/8)",
+      "quantization_tier": "STH3 v2 Pure-Prime Asymmetric P2_G32 (85.94% body) + P4_G64 (embed, lm_head, QKV, L0/1/31 down_proj)",
+      "bf16_size_gb": 16.06,
+      "prime_quant_size_gb": 2.955,
+      "prime_quant_size_gib": 2.752,
+      "compression_ratio_vs_bf16": 5.43,
+      "wikitext2_heldout_test_perplexity": {
+        "bf16_teacher_token_ppl": 12.6503,
+        "naive_rtn_p2_g32_token_ppl": 45.61,
+        "schur_two_pass_gptq_p2_g32_token_ppl": 22.9612,
+        "blockwise_primal_p2_g32_token_ppl": 21.3931,
+        "full_primal_topk_tail_kl_p2_g32_token_ppl": 18.6014
+      },
+      "primal_committed_discrete_flips": 2814,
+      "rx9060xt_gfx1200_decode_tok_per_sec": 93.1
+    },
+    "wan22_ti2v_5b_100pct_full_p4_v2": {
+      "architecture": "UMT5-XXL (5.68B, 24 blocks) + Wan 2.2 TI2V-5B 3D DiT (5.00B, 30 blocks)",
+      "quantization_tier": "100% Full V3_P4_0 (476/476 heavy matrices: 169/169 UMT5 + 307/307 DiT, ZERO BF16 weight matrices)",
+      "codebook_advantage_vs_uniform_int4_db": 1.85,
+      "umt5_xxl": {
+        "bf16_vram_mb": 11361.82,
+        "v1_partial_vram_mb": 4705.46,
+        "v2_full_p4_vram_mb": 3195.87,
+        "compression_ratio_vs_bf16": 3.56,
+        "p4_modules": 169,
+        "unquantized_bf16_matrices": 0,
+        "video_psnr_delta_vs_bf16_umt5_db": -0.04
+      },
+      "wan22_3d_dit": {
+        "bf16_vram_mb": 10023.0,
+        "v1_partial_vram_mb": 2855.23,
+        "v2_full_p4_vram_mb": 2818.5,
+        "compression_ratio_vs_bf16": 3.56,
+        "p4_modules": 307,
+        "unquantized_bf16_matrices": 0,
+        "mean_block_weight_snr_db": 22.58,
+        "min_block_weight_snr_db": 22.15,
+        "v1_min_block_weight_snr_db": 16.41,
+        "time_proj_adaln_val_snr_db": 49.6,
+        "heldout_scene_video_psnr_db": 27.97,
+        "heldout_scene_video_ssim": 0.8764,
+        "v1_end_to_end_scene_video_psnr_db": 24.49,
+        "v1_end_to_end_scene_video_ssim": 0.7648
+      },
+      "combined_vram_gb": {
+        "bf16": 21.38,
+        "v1_partial": 7.56,
+        "v2_100pct_full_p4": 6.01,
+        "vram_saved_gb": 15.37
+      }
+    }
+  }
+}

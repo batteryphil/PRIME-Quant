@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prime-quant"
+version = "2.0.0"
+description = "PRIME-Quant: Prime-Harmonic Sub-4-Bit & 2-Bit Quantization, Schur-Metric Cholesky-GPTQ, Shadowless PRIMAL Healing, and Wave32/Triton Kernels for LLMs & Diffusion Transformers"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+  { name = "Philip Bartsch", email = "batteryphil@users.noreply.github.com" }
+]
+dependencies = [
+  "numpy>=1.24",
+  "torch>=2.2",
+  "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+diffusion = ["diffusers>=0.32", "transformers>=4.46", "pillow>=10.0"]
+dev = ["pytest>=7.4"]
+
+[tool.setuptools.packages.find]
+include = ["prime_quant*"]

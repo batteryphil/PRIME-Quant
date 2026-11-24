@@ -1,0 +1,174 @@
+# PRIME-Quant (`PRIMAL`)
+
+**Prime-Harmonic 2-Bit & 4-Bit Neural Quantization, Schur-Metric Asymmetric Cholesky-GPTQ, Shadowless `PRIMAL` Distillation, and Wave32 / Triton / SIMD Kernels for LLMs & 2D/3D Diffusion Transformers.**
+
+*Author: Philip Bartsch (`batteryphil`) — Private Research & Production Repository.*
+
+---
+
+## 1. Overview & Motivation
+
+Uniform integer grids (`INT4` `[-8..+7]` and symmetric 2-bit `[-3, -1, +1, +3]`) waste dynamic range on heavy-tailed Gaussian/Laplace neural weight blocks (`G = 32` or `G = 64`): uniform steps under-resolve the high-probability core near zero while clipping or over-allocating levels in the tails, and symmetric codebooks ignore empirical small-block skewness.
+
+**PRIME-Quant** replaces uniform integer grids with **Prime-Harmonic signed-scale (`±d` FP16) codebooks** paired with **hardware-native 1-cycle register lookup kernels** and **regime-aware second-order / shadowless discrete optimization**:
+
+| Codebook | Effective Bits / Weight | Discrete Levels (`c_i`) | Scale Format | Hardware Decode Primitive | Primary Regime |
+| :--- | :---: | :--- | :---: | :--- | :--- |
+| **`P2_G32`** | **`2.50 bpw`** (`G=32`) | `[-23, -7, +5, +17]` | Signed `FP16` `±d` | `amd_bfe(0x1105F9E9u, c<<3, 8)` / `pshufb` | Autoregressive LLM body (`85.94%` of `Llama-3 8B`) |
+| **`Q2_G32`** | **`2.50 bpw`** (`G=32`) | `[-2, -1, 0, +1]` | Signed `FP16` `±d` | `(crumb - 2)` arithmetic / Triton | Sparse `Conv2d` / `Linear` 2D Diffusion UNets (`SDXL`) |
+| **`P4_G32` / `P4_G64`** | **`4.50` / `4.25 bpw`** | `[-127, -101, -80, -62, -46, -33, -21, -10, 0, +10, +21, +33, +46, +62, +80, +101]` | Signed `FP16` `±d` | `P4_C0..C3` `amd_bfe` / Triton / `pshufb` / `tbl` | **100% Zero-BF16** 3D Video DiT (`Wan 2.2` + `UMT5-XXL`) & LLM `QKV` / Vocab |
+
+### Why Signed-Scale Prime Codebooks Win
+
+1. **Optimal Voronoi Spacing + `+1.85 dB` Raw SNR over Uniform `INT4`:**
+   - In **`P4_G32` / `P4_G64`**, adjacent step deltas `[26, 21, 18, 16, 13, 12, 11, 10, 10, 11, 12, 13, 16, 18, 21]` place dense resolution around zero (`0, ±10, ±21, ±33`) and logarithmically expanding prime-harmonic steps in the tails (`-127, +101`), outperforming uniform symmetric `INT4` by **`+1.85 dB`** across Gaussian/Laplace Transformer weights.
+   - In **`P2_G32`** (`[-23, -7, +5, +17]`), the outer-to-inner magnitude ratios `|-23 / -7| = 3.286` and `|+17 / +5| = 3.400` straddle the exact 4-level Gaussian Lloyd-Max ratio (`3.336`), vs `3.000` for uniform `[-3, -1, +1, +3]`.
+2. **Zero-Bit Skewness Polarity Alignment (`±d`):**
+   - Every IEEE-754 `FP16` block scale `d` already carries a sign bit. In small `G = 32` blocks, the positive maximum and negative minimum rarely match in magnitude (`E[max / second_extremum] ≈ 1.32`). Evaluating candidate scales across both `+d` and `-d` (`28` ratios across `±max/127` and `±max/101` for `P4`; `±max/23` and `±max/17` for `P2`) aligns the wider rail (`-127` or `-23`) with whichever tail is heavier at **zero extra bits per weight**.
+
+---
+
+## 2. Verified Production Benchmarks
+
+All benchmarks below were measured on an **AMD Radeon RX 9060 XT (`16 GB` GDDR6, `gfx1200` RDNA4)**:
+
+### A. Single-Pass Autoregressive LLM — `Llama-3 8B` (`STH3` v2 Wave32 SWAR)
+- **Recipe:** `85.94%` `P2_G32` (`2.50 bpw`) Transformer body + `P4_G64` (`4.25 bpw`) `embed_tokens`, `lm_head`, `Q/K/V`, and super-weight shield `L{0, 1, 31}.down_proj`.
+
+| Stage / Checkpoint | Weight Size | Compression vs BF16 | Held-Out WikiText-2 Token-PPL | Decode Throughput (`gfx1200`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `BF16` Reference (`16-bit`) | `16.06 GB` | `1.00x` | `12.6503` | — |
+| Naive `RTN` `P2_G32` | `2.955 GB` (`2.752 GiB`) | `5.43x` | `45.6100` | `93.1 tok/s` |
+| + `GQA H_128` + `SwiGLU` Eq + **Schur Two-Pass `GPTQ`** | `2.955 GB` (`2.752 GiB`) | `5.43x` | `22.9612` | `93.1 tok/s` |
+| + Stage-A 8-Window **Shadowless `PRIMAL`** | `2.955 GB` (`2.752 GiB`) | `5.43x` | `21.3931` | `93.1 tok/s` |
+| + Stage-B Upper-8-Layer **Top-128 + Tail Token-KL `PRIMAL`** (`2,814` flips) | **`2.955 GB` (`2.752 GiB`)** | **`5.43x`** | **`18.6014`** | **`93.1 tok/s`** |
+
+### B. 480-Evaluation 3D Video Diffusion — `Wan 2.2 TI2V-5B` + `UMT5-XXL` (`100%` Full `P4_0`, **Zero `BF16` Matrices**)
+- **Recipe:** `476 / 476` heavy weight matrices (`169 / 169` in `5.68B` `UMT5-XXL` including `[256384, 4096]` `shared` vocab + `307 / 307` in `5.00B` `Wan 2.2` 3D DiT including `patch_embedding` `Conv3d`, `condition_embedder`, all `30` DiT blocks, and `proj_out`) compressed to `P4_G32` (`4.50 bpw`), **zero unquantized `BF16` weight matrices**.
+
+| Component / Stack | `BF16` VRAM | `v1` Partial Quant | **`v2` 100% Full `P4_0`** | Min Block Weight SNR | Held-Out Video `PSNR` / `SSIM` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`UMT5-XXL` (`5.68B`, `169/169` `P4_0`)** | `11,361.8 MB` | `4,705.5 MB` *(BF16 vocab)* | **`3,195.9 MB`** (`3.56x`) | — | `-0.04 dB` delta vs `BF16` UMT5 |
+| **`Wan 2.2` 3D DiT (`5.00B`, `307/307` `P4_0`)** | `10,023.0 MB` | `2,855.2 MB` | **`2,818.5 MB`** (`3.56x`) | **`22.15 dB`** (`22.58 dB` mean; `49.6 dB` `time_proj`) | **`27.97 dB` / `0.8764`** *(vs `24.49 dB` / `0.7648` v1)* |
+| **Combined Resident VRAM** | `21.38 GB` *(OOM on 16 GB)* | `7.56 GB` | **`6.01 GB`** (**`-15.37 GB`**) | **`+5.74 dB` higher floor** | Crisp 65-frame `480x704` motion & anatomy |
+
+---
+
+## 3. Core Mathematical Formulation & Regime Guide
+
+### 3.1 Critical Regime Discovery: Single-Pass LLMs vs Iterative Diffusion ODEs
+
+A central empirical finding of **PRIME-Quant** is that **autoregressive Transformers** and **multi-step rectified-flow / diffusion ODEs** sit in fundamentally different error-propagation regimes:
+
+1. **Autoregressive LLMs (`32` causal layers evaluated once per token):**
+   - Each layer sees a fixed stationary activation covariance $H = \frac{1}{N} X^\top X$.
+   - Triangular **Schur-Metric Asymmetric Cholesky-GPTQ** (`alpha_asym = 0.55`) reduces `Llama-3 8B` 2-bit WikiText-2 perplexity from `45.61` $\to$ `22.96`, and two-stage **Shadowless `PRIMAL` + Top-128/Tail Token-KL** drives it down to **`18.60`**.
+2. **Iterative 3D Diffusion Transformers (`30 blocks × 16 steps × 2 CFG = 960` network evaluations per video):**
+   - Unregularized triangular GPTQ column error feedback inflates raw weight perturbation $\|\Delta W\|_F^2$ by `+25%..+35%` along low-eigenvalue directions of a finite calibration sample. Across `480` sequential nonlinear ODE steps, off-manifold latent drift enters those uncalibrated directions and compounds into anatomical morphing (`16.41 dB` worst-case weight SNR).
+   - Conversely, **Exact Orthogonal `H_64` / `H_128` Per-Head Walsh-Hadamard Rotation + Isotropic 28-Ratio `P4_G32`** guarantees **`0%` Frobenius inflation** (`22.58 dB` mean weight SNR, `22.15 dB` minimum across all 300 DiT linear layers), while **Targeted Kronecker `PRIMAL`** heals the two global conditioning bottlenecks:
+     - **4,096-Timestep AdaLN `time_embedder + time_proj` `PRIMAL`** (`1,024` anchor samples at exact `t = 0` for TI2V Frame-0 conditioning + `3,072` samples across `(0, 1000)` $\implies$ **`49.60 dB`** validation SNR).
+     - **Cross-Modal Co-Adapted `text_embedder` `PRIMAL`** (trains quantized `DiT.condition_embedder.text_embedder` directly from quantized `Full-P4 UMT5` outputs onto `FP32 UMT5 -> BF16 text_embedder` targets, canceling cross-modal drift).
+
+> **Important Note on Orthogonal vs Diagonal Pre-Transforms at Small Group Size (`G = 32`):**
+> Never apply non-orthogonal per-column diagonal `SmoothQuant` scaling before small-group (`G = 32`) weight-only quantization. Multiplying columns inside a 32-element group by varying factors $s_j \in [0.35, 2.85]$ inflates intra-group crest factors (`-1.04 dB` weight SNR loss). Strictly orthogonal Sylvester-Hadamard head rotations ($H_d^\top = H_d$, $H_d^2 = I_d$) preserve Euclidean norms identically ($\|H_d x\|_2 = \|x\|_2$) while Gaussianizing heavy-tailed channel outliers.
+
+### 3.2 Scale-Invariant Schur-Metric Asymmetric Cholesky-GPTQ
+
+Implemented in [`prime_quant/gptq.py`](prime_quant/gptq.py):
+
+1. **Exact Reverse-Cholesky Upper Factor (`9x` faster, `< 1.4e-15` FP64 accuracy):**
+   Given damped input covariance $\tilde{H} = H + \lambda \,\mathrm{diag}(H)$, the upper-triangular inverse Cholesky factor satisfying $U U^\top = \tilde{H}^{-1}$ is obtained without sequential column inversions via:
+   $$L_{\text{rev}} = \mathrm{cholesky}\!\left(\mathrm{flip}(\tilde{H}, [0,1])\right), \qquad U = \mathrm{flip}\!\left(L_{\text{rev}}^{-1}, [0,1]\right).$$
+2. **Teacher-Student Asymmetric Cross-Covariance Drift Correction (`G_ts`):**
+   With $G_{ts} = \frac{1}{N} X_{\text{teacher}}^\top X_{\text{student}}$:
+   $$W_{\text{work}} = W + \alpha_{\text{asym}} \, W (\tilde{H} + \lambda_a D)^{-1} (G_{ts} - H)^\top.$$
+3. **Exact Group Schur-Complement Metric ($P_g$) & Pass-2 Scale Polish:**
+   Within each $G$-column block $g$, $P_g = (U_{gg} U_{gg}^\top)^{-1} = U_{gg}^{-1} U_{gg}^{-\top}$ weights candidate signed `FP16` scales across all 28 polarity/clipping ratios before the intra-group error-feedback sweep, followed by closed-form Pass-2 scale polish gated monotonically per row against multi-ratio RTN.
+
+### 3.3 Shadowless `PRIMAL` Discrete + Log-Scale Optimization & Top-K/Tail KL
+
+Implemented in [`prime_quant/primal.py`](prime_quant/primal.py):
+
+- **Zero Master Weights:** Stores only compressed indices `q` (`uint8`/`int8`), `int8` vote accumulators `vote_buf`, and per-group `log_mul` (`FP16` STE `d_cont + (d_f16 - d_cont).detach()`).
+- **Kronecker Fisher Preconditioning:** Normalizes raw weight gradients by factored curvature $\tilde{g}_{\text{out}, i}\,\tilde{h}_{\text{in}, j}$ and local non-uniform codebook step width $|d_{i,g}|\,\Delta c(q_{i,j})$, applying dead-zone proximal thresholding $\tau_{\text{dead}}$ and stochastic rounding into `vote_buf`.
+- **Exact Top-K + Tail-Bucket Token-KL (`topk_tail_kl_loss`):** Computes exact KL divergence using only Top-128 teacher logits (`FP16`) + exact `logsumexp` (`25 MB` RAM total across `32,768` tokens vs `16.8 GB` for full `128,256`-vocab logits) by routing all remaining `V - K` tokens into an exact complement tail probability $p_{\text{tail}} = 1 - \sum_{k=1}^K p_{\text{top}, k}$.
+
+---
+
+## 4. Repository Layout
+
+```text
+PRIME-Quant/
+├── prime_quant/
+│   ├── __init__.py          # Unified public API exports
+│   ├── codebooks.py         # P2_G32, Q2_G32, P4_G32/G64 LUTs, OpenCL hex constants & bit-packers
+│   ├── transforms.py        # FP64 MHA/GQA Walsh-Hadamard head rotations & SwiGLU equilibration
+│   ├── gptq.py              # Schur-Metric Asymmetric Cholesky-GPTQ + <260 MB 16K-row vocab streaming
+│   ├── primal.py            # Shadowless PrimalLUTLinear, FastKroneckerP4Module & Top-K/Tail KL
+│   └── live_runtime.py      # In-VRAM PrimeLiveModule, Triton JIT unpackers & meta SafeTensors v2 I/O
+├── kernels/
+│   ├── prime_swar_opencl.cl # AMDGPU Wave32 (gfx1200 RDNA4 / gfx1013 RDNA2) OpenCL GEMV & INT8 quant
+│   └── prime_simd_cpu.h     # Freestanding C99 x86_64 AVX2 (pshufb) + ARM64 NEON (tbl) CPU kernels
+├── pipelines/
+│   ├── quantize_llama3_p2_primal.py   # End-to-end Llama-3 8B -> 2.75 GiB STH3 v2 P2_G32 + PRIMAL
+│   ├── quantize_wan22_full_p4.py      # End-to-end 100% Full P4_0 Wan 2.2 TI2V-5B + UMT5-XXL builder
+│   └── quantize_sdxl_q2_p4_primal.py  # End-to-end 2-bit Q2_G32 / 4-bit P4_G32 SDXL UNet builder
+├── benchmarks/
+│   └── verified_results.json          # Verified PPL, SNR, PSNR/SSIM, VRAM & tok/s metrics
+├── tests/
+│   └── test_prime_quant.py            # Unit, Triton GPU, SafeTensors meta, PRIMAL & C99 AVX2 test suite
+├── pyproject.toml
+└── LICENSE
+```
+
+---
+
+## 5. Quickstart & Usage
+
+### Run the Full Test Suite (Python + GPU Triton + C99 AVX2 SIMD)
+```bash
+pytest tests/test_prime_quant.py -v
+```
+
+### 1. Quantize `Wan 2.2 TI2V-5B` + `UMT5-XXL` to 100% Full `P4_0` (`6.01 GB` Total VRAM, Zero BF16)
+```bash
+python pipelines/quantize_wan22_full_p4.py \
+    --model-path /path/to/Wan2.2-TI2V-5B-Diffusers \
+    --out-dir ./checkpoints_wan22_p4
+```
+
+Load directly into `torch.device("meta")` skeletons in `< 1.5s`:
+```python
+import torch
+from transformers import AutoConfig, UMT5EncoderModel
+from diffusers import WanTransformer3DModel
+from diffusers.models.transformers.transformer_wan import WanRotaryPosEmbed
+from prime_quant import load_prime_safetensors
+
+te_cfg = AutoConfig.from_pretrained("/path/to/Wan2.2-TI2V-5B-Diffusers", subfolder="text_encoder")
+with torch.device("meta"):
+    text_encoder = UMT5EncoderModel(te_cfg)
+load_prime_safetensors(text_encoder, "./checkpoints_wan22_p4/wan22_umt5_xxl_full_p4.safetensors", device="cuda")
+
+dit_cfg = WanTransformer3DModel.load_config("/path/to/Wan2.2-TI2V-5B-Diffusers", subfolder="transformer")
+with torch.device("meta"):
+    transformer = WanTransformer3DModel.from_config(dit_cfg)
+transformer.rope = WanRotaryPosEmbed(dit_cfg["attention_head_dim"], tuple(dit_cfg["patch_size"]), dit_cfg["rope_max_seq_len"])
+load_prime_safetensors(transformer, "./checkpoints_wan22_p4/wan22_ti2v_5b_dit_full_p4.safetensors", device="cuda")
+```
+
+### 2. Quantize & Distill `Llama-3 8B` to `2.75 GiB` Pure-Prime `P2_G32` (`STH3` v2)
+```bash
+python pipelines/quantize_llama3_p2_primal.py \
+    --model-path /path/to/Meta-Llama-3-8B-Instruct \
+    --wikitext-parquet-dir /path/to/wikitext-2-raw-v1 \
+    --out-bin ./llama3_8b_p2_primal_swar.bin
+```
+
+### 3. Quantize & Heal `SDXL` `UNet2DConditionModel` (`2.50 bpw` `Q2_G32` or `4.50 bpw` `P4_G32`)
+```bash
+python pipelines/quantize_sdxl_q2_p4_primal.py \
+    --model-path /path/to/stable-diffusion-xl-base-1.0 \
+    --out-safetensors ./sdxl_unet_q2_primal.safetensors \
+    --bits 2
+```

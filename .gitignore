@@ -1,0 +1,32 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.o
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+*.egg-info/
+
+# Never commit model weights, checkpoints, or rendered media
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.mp4
+*.gif
+*.png
+*.jpg
+*.jpeg
+*.wav
+
+# Secrets / env
+.env
+.env.*
+*.pem
+*.key
