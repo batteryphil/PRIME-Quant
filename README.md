@@ -52,6 +52,17 @@ All benchmarks below were measured on an **AMD Radeon RX 9060 XT (`16 GB` GDDR6,
 | **`Wan 2.2` 3D DiT (`5.00B`, `307/307` `P4_0`)** | `10,023.0 MB` | `2,855.2 MB` | **`2,818.5 MB`** (`3.56x`) | **`22.15 dB`** (`22.58 dB` mean; `49.6 dB` `time_proj`) | **`27.97 dB` / `0.8764`** *(vs `24.49 dB` / `0.7648` v1)* |
 | **Combined Resident VRAM** | `21.38 GB` *(OOM on 16 GB)* | `7.56 GB` | **`6.01 GB`** (**`-15.37 GB`**) | **`+5.74 dB` higher floor** | Crisp 65-frame `480x704` motion & anatomy |
 
+### C. From-Scratch `P4_G32` & `P2_G32` Pretraining — `10.13M` TinyStories Llama (`84.42%` Quantized Body)
+- **Setup:** 6-layer Llama-style Transformer (`d=384`, `6Q/2KV` GQA, SwiGLU `896`, RoPE, RMSNorm, `4096`-vocab BPE, `2,000` steps = `16.38M` unique TinyStories tokens) trained from random initialization with [`PrimeScratchLinear`](prime_quant/scratch_train.py) (zero FP32 master weights) and [`PrimeQATLinear`](prime_quant/scratch_train.py), then exported via `save_prime_safetensors()` and re-hydrated into `torch.device("meta")` via `load_prime_safetensors()`.
+
+| Mode | Held-Out Val Loss | Val PPL | Meta-Reload Δ | Body Train Mem | Bytes / Param | Disk / VRAM | Train Throughput (`gfx1200`) | `±d` Polarity Split |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`bf16`** (baseline) | `2.0335` | `7.64` | — | `102.63 MB` | `12.00` | `20.26 MB` | `147.6k tok/s` | — |
+| **`qat_p4`** (`P4_G32`, `4.50 bpw`) | **`2.0266`** | **`7.59`** | `0.00067` | `102.63 MB` | `12.00` | **`7.98 MB`** | `86.3k tok/s` | `+62.0% / -38.0%` |
+| **`qat_p2`** (`P2_G32`, `2.50 bpw`) | **`2.0954`** | **`8.13`** | `0.01072` | `102.63 MB` | `12.00` | **`5.84 MB`** | `86.4k tok/s` | `+49.9% / -50.1%` |
+| **`shadowless_p4`** (**0 FP32 master**) | **`2.0781`** | **`7.99`** | **`0.00003`** | **`21.54 MB`** (`4.76x`) | **`2.52`** | **`7.98 MB`** | `75.3k tok/s` | `+61.0% / -39.0%` |
+| **`shadowless_p2`** (**0 FP32 master**) | **`2.1527`** | **`8.61`** | **`0.00004`** | **`21.54 MB`** (`4.76x`) | **`2.52`** | **`5.84 MB`** | `76.3k tok/s` | `+49.9% / -50.1%` |
+
 ---
 
 ## 3. Core Mathematical Formulation & Regime Guide
@@ -87,10 +98,10 @@ Implemented in [`prime_quant/gptq.py`](prime_quant/gptq.py):
 
 ### 3.3 Shadowless `PRIMAL` Discrete + Log-Scale Optimization & Top-K/Tail KL
 
-Implemented in [`prime_quant/primal.py`](prime_quant/primal.py):
+Implemented in [`prime_quant/primal.py`](prime_quant/primal.py) (PTQ healing) and [`prime_quant/scratch_train.py`](prime_quant/scratch_train.py) (from-scratch pretraining):
 
-- **Zero Master Weights:** Stores only compressed indices `q` (`uint8`/`int8`), `int8` vote accumulators `vote_buf`, and per-group `log_mul` (`FP16` STE `d_cont + (d_f16 - d_cont).detach()`).
-- **Kronecker Fisher Preconditioning:** Normalizes raw weight gradients by factored curvature $\tilde{g}_{\text{out}, i}\,\tilde{h}_{\text{in}, j}$ and local non-uniform codebook step width $|d_{i,g}|\,\Delta c(q_{i,j})$, applying dead-zone proximal thresholding $\tau_{\text{dead}}$ and stochastic rounding into `vote_buf`.
+- **Zero Master Weights:** Stores only compressed indices `q` (`uint8`/`int8`), `int8` vote accumulators `vote_buf`, and per-group scales (`log_mul` for PTQ; scale-invariant polarity-flippable `d_scale_unit * d_mul` for from-scratch training via `FP16` STE `d_cont + (d_f16 - d_cont).detach()`).
+- **Kronecker Fisher Preconditioning:** Normalizes raw weight gradients by factored curvature $\tilde{g}_{\text{out}, i}\,\tilde{h}_{\text{in}, j}$ and local non-uniform codebook step width $|d_{i,g}|\,\Delta c(q_{i,j})$, applying dead-zone proximal thresholding $\tau_{\text{dead}}$ and stochastic rounding into `vote_buf`, with zero-sync $O(N)$ priority-weighted thinning in `PrimeScratchLinear.commit_votes()`.
 - **Exact Top-K + Tail-Bucket Token-KL (`topk_tail_kl_loss`):** Computes exact KL divergence using only Top-128 teacher logits (`FP16`) + exact `logsumexp` (`25 MB` RAM total across `32,768` tokens vs `16.8 GB` for full `128,256`-vocab logits) by routing all remaining `V - K` tokens into an exact complement tail probability $p_{\text{tail}} = 1 - \sum_{k=1}^K p_{\text{top}, k}$.
 
 ---
@@ -105,6 +116,7 @@ PRIME-Quant/
 │   ├── transforms.py        # FP64 MHA/GQA Walsh-Hadamard head rotations & SwiGLU equilibration
 │   ├── gptq.py              # Schur-Metric Asymmetric Cholesky-GPTQ + <260 MB 16K-row vocab streaming
 │   ├── primal.py            # Shadowless PrimalLUTLinear, FastKroneckerP4Module & Top-K/Tail KL
+│   ├── scratch_train.py     # From-scratch PrimeScratchLinear (0 master weights) & PrimeQATLinear
 │   └── live_runtime.py      # In-VRAM PrimeLiveModule, Triton JIT unpackers & meta SafeTensors v2 I/O
 ├── kernels/
 │   ├── prime_swar_opencl.cl # AMDGPU Wave32 (gfx1200 RDNA4 / gfx1013 RDNA2) OpenCL GEMV & INT8 quant
@@ -112,11 +124,12 @@ PRIME-Quant/
 ├── pipelines/
 │   ├── quantize_llama3_p2_primal.py   # End-to-end Llama-3 8B -> 2.75 GiB STH3 v2 P2_G32 + PRIMAL
 │   ├── quantize_wan22_full_p4.py      # End-to-end 100% Full P4_0 Wan 2.2 TI2V-5B + UMT5-XXL builder
-│   └── quantize_sdxl_q2_p4_primal.py  # End-to-end 2-bit Q2_G32 / 4-bit P4_G32 SDXL UNet builder
+│   ├── quantize_sdxl_q2_p4_primal.py  # End-to-end 2-bit Q2_G32 / 4-bit P4_G32 SDXL UNet builder
+│   └── train_tinystories_10m_scratch.py # 10M TinyStories BF16 vs QAT vs Shadowless P4/P2 benchmark
 ├── benchmarks/
 │   └── verified_results.json          # Verified PPL, SNR, PSNR/SSIM, VRAM & tok/s metrics
 ├── tests/
-│   └── test_prime_quant.py            # Unit, Triton GPU, SafeTensors meta, PRIMAL & C99 AVX2 test suite
+│   └── test_prime_quant.py            # Unit, Triton GPU, SafeTensors meta, PRIMAL, Scratch & SIMD tests
 ├── pyproject.toml
 └── LICENSE
 ```
@@ -171,4 +184,12 @@ python pipelines/quantize_sdxl_q2_p4_primal.py \
     --model-path /path/to/stable-diffusion-xl-base-1.0 \
     --out-safetensors ./sdxl_unet_q2_primal.safetensors \
     --bits 2
+```
+
+### 4. Train a `10M` TinyStories Llama From Scratch at `P4_G32` & `P2_G32` (QAT-STE & Zero-Master-Weight Shadowless)
+```bash
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python pipelines/train_tinystories_10m_scratch.py \
+    --out-dir ./tinystories_10m_out \
+    --steps 2000 \
+    --eval-every 500
 ```

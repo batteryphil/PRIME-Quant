@@ -548,7 +548,64 @@ def test_opencl_rocm_wave32_kernel_parity():
         assert float(np.max(np.abs(y_got - y_ref))) < 1e-4
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_scratch_train_p4_p2_and_qat(device):
+    """Verifies shadowless PrimeScratchLinear (P4/P2/Q2, with bias & rebalance) and PrimeQATLinear."""
+    from prime_quant import PrimeQATLinear, PrimeScratchLinear
+
+    torch.manual_seed(2026)
+    x = torch.randn(16, 64, device=device)
+    w_tgt = torch.randn(32, 64, device=device) * 0.08
+    b_tgt = torch.randn(32, device=device) * 0.05
+    y_ref = F.linear(x, w_tgt, b_tgt)
+
+    for fmt in ("p4_0", "p2_0", "q2_0"):
+        layer = PrimeScratchLinear(64, 32, fmt=fmt, group_size=32, bias=True, init_std=0.04).to(device)
+        opt = torch.optim.AdamW(layer.parameters(), lr=3e-2)
+        with torch.no_grad():
+            loss0 = float(F.mse_loss(layer(x), y_ref).item())
+        flips = 0
+        for step in range(40):
+            opt.zero_grad(set_to_none=True)
+            loss = F.mse_loss(layer(x), y_ref)
+            loss.backward()
+            assert layer.bias.grad is not None and float(layer.bias.grad.abs().sum().item()) > 0.0
+            opt.step()
+            flips += layer.commit_votes(threshold=4, max_frac=0.15)
+            if step == 20:
+                layer.rebalance_rails(rail_frac_thresh=0.10)
+        with torch.no_grad():
+            y_tr = layer(x)
+            loss1 = float(F.mse_loss(y_tr, y_ref).item())
+            live = layer.to_live_module(device=device, compute_dtype=torch.float32)
+            y_live = live(x)
+        assert loss1 < loss0 * 0.6, f"PrimeScratchLinear({fmt}) failed to converge: {loss0:.4f} -> {loss1:.4f}"
+        assert flips > 0, f"PrimeScratchLinear({fmt}) committed 0 discrete flips"
+        assert float((y_tr - y_live).abs().max().item()) < 1e-4, f"PrimeScratchLinear({fmt}) live export mismatch"
+
+    for fmt in ("p4_0", "p2_0"):
+        ql = PrimeQATLinear(64, 32, fmt=fmt, group_size=32, bias=True, init_std=0.04).to(device)
+        opt_q = torch.optim.AdamW(ql.parameters(), lr=2e-2)
+        with torch.no_grad():
+            q_loss0 = float(F.mse_loss(ql(x), y_ref).item())
+        for _ in range(30):
+            opt_q.zero_grad(set_to_none=True)
+            F.mse_loss(ql(x), y_ref).backward()
+            opt_q.step()
+        with torch.no_grad():
+            q_loss1 = float(F.mse_loss(ql(x), y_ref).item())
+            live_q = ql.to_live_module(device=device, compute_dtype=torch.float32)
+            y_qlive = live_q(x)
+        assert q_loss1 < q_loss0 * 0.5, f"PrimeQATLinear({fmt}) failed to converge: {q_loss0:.4f} -> {q_loss1:.4f}"
+        assert torch.isfinite(y_qlive).all()
+
+
 def test_all_pipelines_compile_cleanly():
     pipe_dir = os.path.join(REPO_ROOT, "pipelines")
-    for fname in ("quantize_wan22_full_p4.py", "quantize_llama3_p2_primal.py", "quantize_sdxl_q2_p4_primal.py"):
+    for fname in (
+        "quantize_wan22_full_p4.py",
+        "quantize_llama3_p2_primal.py",
+        "quantize_sdxl_q2_p4_primal.py",
+        "train_tinystories_10m_scratch.py",
+    ):
         py_compile.compile(os.path.join(pipe_dir, fname), doraise=True)

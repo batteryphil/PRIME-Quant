@@ -44,6 +44,10 @@ from .primal import (
     sim_x_int8_ste,
     topk_tail_kl_loss,
 )
+from .scratch_train import (
+    PrimeQATLinear,
+    PrimeScratchLinear,
+)
 from .transforms import (
     apply_mha_vo_hadamard,
     apply_swiglu_up_down_balance,
@@ -91,4 +95,6 @@ __all__ = [
     "sim_x_int8_group128",
     "sim_x_int8_ste",
     "topk_tail_kl_loss",
+    "PrimeScratchLinear",
+    "PrimeQATLinear",
 ]
