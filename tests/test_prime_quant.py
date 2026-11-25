@@ -127,48 +127,114 @@ def test_hadamard_and_swiglu_exact_invariance():
         y_after = _run_gqa()
     assert (y_before - y_after).abs().max().item() < 1e-5
 
-    # 2. SwiGLU up <-> down balance exact forward invariance
-    gate = nn.Linear(128, 256, bias=False)
-    up = nn.Linear(128, 256, bias=True)
-    down = nn.Linear(256, 128, bias=False)
-    with torch.no_grad():
-        down.weight.data[:, 7] *= 15.0  # Inject strong column outlier
-        z = torch.randn(4, 16, 128)
-        s_before = down(F.silu(gate(z)) * up(z))
-        apply_swiglu_up_down_balance(up, down)
-        s_after = down(F.silu(gate(z)) * up(z))
-    assert (s_before - s_after).abs().max().item() < 1e-5
+    # 2. SwiGLU up <-> down balance exact forward invariance (both default l2_col and amax_geom modes)
+    for sw_mode in ("l2_col", "amax_geom"):
+        gate = nn.Linear(128, 256, bias=False)
+        up = nn.Linear(128, 256, bias=True)
+        down = nn.Linear(256, 128, bias=False)
+        with torch.no_grad():
+            down.weight.data[:, 7] *= 15.0  # Inject strong column outlier
+            z = torch.randn(4, 16, 128)
+            s_before = down(F.silu(gate(z)) * up(z))
+            apply_swiglu_up_down_balance(up, down, mode=sw_mode)
+            s_after = down(F.silu(gate(z)) * up(z))
+        assert (s_before - s_after).abs().max().item() < 1e-5
 
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_gptq_quantize_prime_and_vocab_streaming(device: str):
     torch.manual_seed(99)
-    # Ill-conditioned activation covariance so Cholesky-GPTQ demonstrably beats isotropic RTN
-    x_cal = torch.randn(512, 128, device=device) * torch.linspace(0.1, 8.0, 128, device=device)
+    # Correlated, ill-conditioned activation covariance so Cholesky-GPTQ demonstrably beats isotropic RTN
+    x_cal = (
+        torch.randn(512, 32, device=device) @ torch.randn(32, 128, device=device) * 0.35
+        + torch.randn(512, 128, device=device) * 0.25
+    ) * torch.linspace(0.2, 4.0, 128, device=device)
     H = (x_cal.T @ x_cal) / float(x_cal.shape[0])
-    G_ts = H + 0.02 * torch.randn_like(H)
     w = torch.randn(64, 128, device=device)
 
     for fmt, grp in [("p4_0", 32), ("p4_0", 64), ("p2_0", 32), ("q2_0", 32)]:
         _, _, w_rtn = gptq_quantize_prime(w, 128, fmt=fmt, group_size=grp, H_in=None, device=device)
         q_g, d_g, w_gptq = gptq_quantize_prime(
-            w, 128, fmt=fmt, group_size=grp, H_in=H, device=device, G_ts=G_ts, alpha_asym=0.5
+            w, 128, fmt=fmt, group_size=grp, H_in=H, device=device
         )
         assert q_g.device.type == "cpu" and d_g.device.type == "cpu"
+        if fmt == "q2_0":
+            assert q_g.dtype == torch.int8 and int(q_g.min().item()) >= -2 and int(q_g.max().item()) <= 1
         out_err_rtn = ((w - w_rtn.to(device)) @ x_cal.T).pow(2).mean().item()
         out_err_gptq = ((w - w_gptq.to(device)) @ x_cal.T).pow(2).mean().item()
-        assert out_err_gptq <= out_err_rtn + 1e-6
+        # Every format (including q2_0!) must strictly improve activation-weighted error over RTN
+        assert out_err_gptq < out_err_rtn * 0.90, f"{fmt} G={grp} failed to beat RTN: {out_err_gptq} vs {out_err_rtn}"
 
-    # Padded non-multiple-of-32 columns (cols_real=48 -> pcols=64)
+    # Verify G_ts asymmetric drift correction improves Teacher-Student MSE and respects explicit max_frob_ratio
+    x_t = torch.randn(512, 128, device=device)
+    x_s = 0.85 * x_t + 0.15 * torch.randn_like(x_t)
+    H_s = (x_s.T @ x_s) / float(x_s.shape[0])
+    G_ts = (x_t.T @ x_s) / float(x_s.shape[0])
+    _, _, w_rtn_ts = gptq_quantize_prime(w, 128, fmt="p2_0", group_size=32, H_in=None, device=device)
+    _, _, w_a0_ts = gptq_quantize_prime(w, 128, fmt="p2_0", group_size=32, H_in=H_s, device=device, alpha_asym=0.0)
+    _, _, w_a55_ts = gptq_quantize_prime(w, 128, fmt="p2_0", group_size=32, H_in=H_s, device=device, G_ts=G_ts, alpha_asym=0.55)
+    yt = w @ x_t.T
+    ts_mse_rtn = (yt - w_rtn_ts.to(device) @ x_s.T).pow(2).mean().item()
+    ts_mse_a0 = (yt - w_a0_ts.to(device) @ x_s.T).pow(2).mean().item()
+    ts_mse_a55 = (yt - w_a55_ts.to(device) @ x_s.T).pow(2).mean().item()
+    assert ts_mse_a55 < ts_mse_a0 < ts_mse_rtn
+
+    # Explicit Frobenius cap bounds per-row Frobenius ratio relative to RTN
+    _, _, w_cap = gptq_quantize_prime(w, 128, fmt="p2_0", group_size=32, H_in=H, device=device, max_frob_ratio=1.35)
+    _, _, w_rtn_c = gptq_quantize_prime(w, 128, fmt="p2_0", group_size=32, H_in=None, device=device)
+    fg = (w - w_cap.to(device)).pow(2).sum(dim=1)
+    fr = (w - w_rtn_c.to(device)).pow(2).sum(dim=1)
+    assert bool((fg <= 1.35 * fr + 1e-5).all().item())
+
+    # Padded non-multiple-of-32 columns (cols_real=48 -> pcols=64) for both p4_0 and p2_0
     w_pad = F.pad(torch.randn(32, 48, device=device), (0, 16))
     h48 = torch.eye(48, device=device)
-    _, _, w_p_deq = gptq_quantize_prime(w_pad, 48, fmt="p4_0", group_size=32, H_in=h48, device=device)
-    assert float(w_p_deq[:, 48:].abs().max().item()) == 0.0
+    for fmt_p in ("p4_0", "p2_0"):
+        _, _, w_p_deq = gptq_quantize_prime(w_pad, 48, fmt=fmt_p, group_size=32, H_in=h48, device=device)
+        assert float(w_p_deq[:, 48:].abs().max().item()) == 0.0
+    # Verify p2_0 RTN scale on padded last group [32:48] is NOT corrupted by dummy zeros [48:64]
+    w_p2_pad = F.pad(torch.full((4, 48), 0.5, device=device), (0, 16))
+    _, d_p2_pad, w_p2_pad_deq = gptq_quantize_prime(w_p2_pad, 48, fmt="p2_0", group_size=32, H_in=None, device=device)
+    assert (w_p2_pad_deq[:, 32:48] - 0.5).abs().max().item() < 0.02
 
     # Large-row (>32768) 16K-row streaming vocabulary path
     w_vocab = torch.randn(33000, 64)
     qv, dv, w_empty = gptq_quantize_prime(w_vocab, 64, fmt="p4_0", group_size=32, H_in=None, device=device)
     assert qv.shape == (33000, 64) and dv.shape == (33000, 2) and w_empty.numel() == 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_prime_live_module_apply_precision_and_p4_g64(device: str):
+    torch.manual_seed(2026)
+    # 1. Verify _apply preserves bit-exact FP16 d_f16 and FP32 bias across .to(bfloat16) / .to(float16)
+    q = torch.randint(0, 16, (8, 64), dtype=torch.int8)
+    d = torch.tensor([[0.12345, -0.05678]] * 8, dtype=torch.float16)
+    b = torch.linspace(-0.314159, 0.271828, 8, dtype=torch.float32)
+    mod = PrimeLiveModule(
+        "linear", "p4_0", (8, 64), 64, False, pack_p4_u8(q), d.clone(), bias=b.clone(), compute_dtype=torch.float32
+    ).to(device)
+    d_orig = mod.d_f16.clone()
+    b_orig = mod.bias.clone()
+    mod.to(torch.bfloat16)
+    assert mod.d_f16.dtype == torch.float16 and torch.equal(mod.d_f16, d_orig)
+    assert mod.bias.dtype == torch.float32 and torch.equal(mod.bias, b_orig)
+    mod.to(torch.float16)
+    assert mod.d_f16.dtype == torch.float16 and torch.equal(mod.d_f16, d_orig)
+    assert mod.bias.dtype == torch.float32 and torch.equal(mod.bias, b_orig)
+
+    # 2. Verify P4_G64 (group_size=64) works natively in PrimeLiveModule (Linear and Embedding)
+    w64 = torch.randn(16, 128, device=device)
+    q64, d64, w64_ref = gptq_quantize_prime(w64, 128, fmt="p4_0", group_size=64, H_in=None, device=device)
+    m64 = PrimeLiveModule(
+        "linear", "p4_0", (16, 128), 128, False, pack_p4_u8(q64), d64, compute_dtype=torch.float32
+    ).to(device)
+    assert m64.group_size == 64
+    assert torch.allclose(m64.unpack_weight(torch.float32), w64_ref.to(device), atol=1e-6)
+    e64 = PrimeLiveModule(
+        "embedding", "p4_0", (16, 128), 128, False, pack_p4_u8(q64), d64, compute_dtype=torch.float32
+    ).to(device)
+    ids = torch.tensor([[0, 5, 15]], device=device)
+    assert torch.allclose(e64(ids), w64_ref.to(device)[ids], atol=1e-6)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm required for Triton parity test")
@@ -353,7 +419,7 @@ def test_c99_avx2_and_scalar_cpu_simd_parity():
         with open(c_file, "w", encoding="utf-8") as f:
             f.write(c_wrapper)
 
-        for tag, flags in [("scalar", ["-O2"]), ("avx2", ["-O3", "-mavx2", "-mfma"])]:
+        for tag, flags in [("scalar", ["-O2"]), ("avx2_nofma", ["-O3", "-mavx2"]), ("avx2_fma", ["-O3", "-mavx2", "-mfma"])]:
             so_file = os.path.join(td, f"libpq_{tag}.so")
             subprocess.run(["gcc", *flags, "-shared", "-fPIC", c_file, "-o", so_file], check=True)
             lib = ctypes.CDLL(so_file)
@@ -370,6 +436,116 @@ def test_c99_avx2_and_scalar_cpu_simd_parity():
             assert abs(got_p4 - ref_p4) < 1e-4, f"{tag} P4 mismatch: {got_p4} vs {ref_p4}"
             assert abs(got_p2 - ref_p2) < 1e-4, f"{tag} P2 mismatch: {got_p2} vs {ref_p2}"
             assert abs(got_q2 - ref_q2) < 1e-4, f"{tag} Q2 mismatch: {got_q2} vs {ref_q2}"
+
+
+def test_opencl_rocm_wave32_kernel_parity():
+    """Verifies kernels/prime_swar_opencl.cl on live AMD ROCm OpenCL (P2_G32, P4_G64, P4_G32, non-mult-of-4 rows)."""
+    from prime_quant import DT_P4_G32, sim_x_int8_group128
+
+    try:
+        cl = ctypes.CDLL("libOpenCL.so.1")
+    except OSError:
+        pytest.skip("libOpenCL.so.1 not available")
+
+    cl.clGetPlatformIDs.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    cl.clGetPlatformInfo.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+    cl.clGetDeviceIDs.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    cl.clCreateContext.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    cl.clCreateContext.restype = ctypes.c_void_p
+    cl.clCreateCommandQueue.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_void_p]
+    cl.clCreateCommandQueue.restype = ctypes.c_void_p
+    cl.clCreateProgramWithSource.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    cl.clCreateProgramWithSource.restype = ctypes.c_void_p
+    cl.clBuildProgram.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+    cl.clCreateKernel.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    cl.clCreateKernel.restype = ctypes.c_void_p
+    cl.clCreateBuffer.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+    cl.clCreateBuffer.restype = ctypes.c_void_p
+    cl.clSetKernelArg.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p]
+    cl.clEnqueueNDRangeKernel.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    cl.clEnqueueReadBuffer.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    cl.clFinish.argtypes = [ctypes.c_void_p]
+
+    n_plat = ctypes.c_uint(0)
+    cl.clGetPlatformIDs(0, None, ctypes.byref(n_plat))
+    if n_plat.value == 0:
+        pytest.skip("No OpenCL platforms available")
+    plats = (ctypes.c_void_p * n_plat.value)()
+    cl.clGetPlatformIDs(n_plat.value, plats, None)
+
+    dev_id = None
+    for p in plats:
+        pbuf = ctypes.create_string_buffer(256)
+        cl.clGetPlatformInfo(p, 0x0902, 256, pbuf, None)
+        if "AMD" not in pbuf.value.decode():
+            continue
+        nd = ctypes.c_uint(0)
+        if cl.clGetDeviceIDs(p, 4, 0, None, ctypes.byref(nd)) == 0 and nd.value > 0:
+            devs = (ctypes.c_void_p * nd.value)()
+            cl.clGetDeviceIDs(p, 4, nd.value, devs, None)
+            dev_id = devs[0]
+            break
+    if dev_id is None:
+        pytest.skip("AMD ROCm OpenCL GPU platform not available")
+
+    err = ctypes.c_int(0)
+    devs_arr = (ctypes.c_void_p * 1)(dev_id)
+    ctx = cl.clCreateContext(None, 1, devs_arr, None, None, ctypes.byref(err))
+    q = cl.clCreateCommandQueue(ctx, dev_id, 0, ctypes.byref(err))
+    with open(os.path.join(REPO_ROOT, "kernels", "prime_swar_opencl.cl"), "rb") as f:
+        src = f.read()
+    src_ptr, src_len = ctypes.c_char_p(src), ctypes.c_size_t(len(src))
+    prog = cl.clCreateProgramWithSource(ctx, 1, ctypes.byref(src_ptr), ctypes.byref(src_len), ctypes.byref(err))
+    assert cl.clBuildProgram(prog, 1, devs_arr, b"-cl-std=CL2.0", None, None) == 0
+
+    k_quant = cl.clCreateKernel(prog, b"k_quant_g128", ctypes.byref(err))
+    k_gemv = cl.clCreateKernel(prog, b"k_prime_gemv_4r", ctypes.byref(err))
+
+    torch.manual_seed(2026)
+    rows, cols = 61, 512  # Non-multiple of 4 rows tests guarded row-clamping!
+    x = torch.randn(cols, dtype=torch.float32).numpy()
+    x_q_ref = sim_x_int8_group128(torch.from_numpy(x)).numpy()
+    d_in = cl.clCreateBuffer(ctx, (1 << 2) | (1 << 5), x.nbytes, x.ctypes.data, ctypes.byref(err))
+    d_xq = cl.clCreateBuffer(ctx, 1 << 0, cols, None, ctypes.byref(err))
+    d_xsc = cl.clCreateBuffer(ctx, 1 << 0, (cols // 128) * 4, None, ctypes.byref(err))
+    n_grp = ctypes.c_int(cols // 128)
+    for idx, val in enumerate([ctypes.c_void_p(d_in), ctypes.c_void_p(d_xq), ctypes.c_void_p(d_xsc)]):
+        cl.clSetKernelArg(k_quant, idx, ctypes.sizeof(ctypes.c_void_p), ctypes.byref(val))
+    cl.clSetKernelArg(k_quant, 3, 4, ctypes.byref(n_grp))
+    gsz_q, lsz_q = ctypes.c_size_t(((cols // 128 + 1) // 2) * 64), ctypes.c_size_t(64)
+    assert cl.clEnqueueNDRangeKernel(q, k_quant, 1, None, ctypes.byref(gsz_q), ctypes.byref(lsz_q), 0, None, None) == 0
+    cl.clFinish(q)
+
+    for dt_code, G in [(DT_P2_G32, 32), (DT_P4_G64, 64), (DT_P4_G32, 32)]:
+        if dt_code == DT_P2_G32:
+            qi = torch.randint(0, 4, (rows, cols), dtype=torch.uint8)
+            pk = pack_p2_u8(qi).numpy()
+            lut = torch.tensor(P2_LUT_LIST)
+        else:
+            qi = torch.randint(0, 16, (rows, cols), dtype=torch.int8)
+            pk = pack_p4_u8(qi).numpy()
+            lut = torch.tensor(P4_LUT_LIST)
+        df16 = (torch.randn(rows, cols // G) * 0.05).to(torch.float16)
+        w_ref = (lut[qi.long()].view(rows, cols // G, G) * df16.float().unsqueeze(-1)).view(rows, cols).numpy()
+        y_ref = w_ref @ x_q_ref
+
+        df_np = df16.numpy().astype("<f2")
+        d_w = cl.clCreateBuffer(ctx, (1 << 2) | (1 << 5), pk.nbytes, pk.ctypes.data, ctypes.byref(err))
+        d_ws = cl.clCreateBuffer(ctx, (1 << 2) | (1 << 5), df_np.nbytes, df_np.ctypes.data, ctypes.byref(err))
+        d_y = cl.clCreateBuffer(ctx, 1 << 1, rows * 4, None, ctypes.byref(err))
+        for idx, val in enumerate([
+            ctypes.c_void_p(d_w), ctypes.c_void_p(d_ws), ctypes.c_void_p(d_xq),
+            ctypes.c_void_p(d_xsc), ctypes.c_void_p(d_y),
+        ]):
+            cl.clSetKernelArg(k_gemv, idx, ctypes.sizeof(ctypes.c_void_p), ctypes.byref(val))
+        cl.clSetKernelArg(k_gemv, 5, 4, ctypes.byref(ctypes.c_int(rows)))
+        cl.clSetKernelArg(k_gemv, 6, 4, ctypes.byref(ctypes.c_int(cols)))
+        cl.clSetKernelArg(k_gemv, 7, 4, ctypes.byref(ctypes.c_uint(dt_code)))
+        gsz_g, lsz_g = ctypes.c_size_t(((rows + 31) // 32) * 256), ctypes.c_size_t(256)
+        assert cl.clEnqueueNDRangeKernel(q, k_gemv, 1, None, ctypes.byref(gsz_g), ctypes.byref(lsz_g), 0, None, None) == 0
+        y_got = np.zeros(rows, dtype=np.float32)
+        cl.clEnqueueReadBuffer(q, d_y, 1, 0, y_got.nbytes, y_got.ctypes.data, 0, None, None)
+        assert float(np.max(np.abs(y_got - y_ref))) < 1e-4
 
 
 def test_all_pipelines_compile_cleanly():

@@ -845,7 +845,10 @@ def build_llama3_p2_primal(
             g_qkv.mul_(1.0 / n_tok_tr)
 
             qkv_cat = torch.cat([qw_t, kw_t, vw_t], dim=0)
-            qkv_idx, qkv_d, _ = gptq_quantize_prime(qkv_cat, d_model, fmt="p4_0", group_size=64, H_in=h_qkv, device=device_str, G_ts=g_qkv, alpha_asym=0.55)
+            qkv_idx, qkv_d, _ = gptq_quantize_prime(
+                qkv_cat, d_model, fmt="p4_0", group_size=64, H_in=h_qkv, device=device_str,
+                G_ts=g_qkv, alpha_asym=0.55, max_frob_ratio=None,
+            )
             del qkv_cat, h_qkv, g_qkv
             kv_dim = n_kv_heads * head_dim
             qi, ki, vi = qkv_idx[:d_model].to(dev), qkv_idx[d_model : d_model + kv_dim].to(dev), qkv_idx[d_model + kv_dim :].to(dev)
@@ -885,7 +888,10 @@ def build_llama3_p2_primal(
             h_o.mul_(1.0 / n_tok_tr)
             g_o.mul_(1.0 / n_tok_tr)
 
-            oi_c, od_c, _ = gptq_quantize_prime(ow_t, d_model, fmt="p2_0", group_size=32, H_in=h_o, device=device_str, G_ts=g_o, alpha_asym=0.55)
+            oi_c, od_c, _ = gptq_quantize_prime(
+                ow_t, d_model, fmt="p2_0", group_size=32, H_in=h_o, device=device_str,
+                G_ts=g_o, alpha_asym=0.55, max_frob_ratio=None,
+            )
             oi, od = oi_c.to(dev), od_c.to(dev)
             ow_s = dequant_lut_idx(oi, od, DT_P2_G32, torch.bfloat16)
             ow_tb = ow_t.to(torch.bfloat16)
@@ -909,7 +915,10 @@ def build_llama3_p2_primal(
             g_mlp.mul_(1.0 / n_tok_tr)
 
             gu_cat = torch.cat([gw_t, uw_t], dim=0)
-            gu_idx, gu_d, _ = gptq_quantize_prime(gu_cat, d_model, fmt="p2_0", group_size=32, H_in=h_mlp, device=device_str, G_ts=g_mlp, alpha_asym=0.55)
+            gu_idx, gu_d, _ = gptq_quantize_prime(
+                gu_cat, d_model, fmt="p2_0", group_size=32, H_in=h_mlp, device=device_str,
+                G_ts=g_mlp, alpha_asym=0.55, max_frob_ratio=None,
+            )
             del gu_cat, h_mlp, g_mlp
             gi, ui = gu_idx[:ffn_dim].to(dev), gu_idx[ffn_dim:].to(dev)
             gd, ud = gu_d[:ffn_dim].to(dev), gu_d[ffn_dim:].to(dev)
@@ -936,7 +945,10 @@ def build_llama3_p2_primal(
 
             dn_fmt = "p4_0" if dn_dt == DT_P4_G64 else "p2_0"
             dn_grp = 64 if dn_dt == DT_P4_G64 else 32
-            di_c, dd_c, _ = gptq_quantize_prime(dw_t, ffn_dim, fmt=dn_fmt, group_size=dn_grp, H_in=h_dn, device=device_str, G_ts=g_dn, alpha_asym=0.50)
+            di_c, dd_c, _ = gptq_quantize_prime(
+                dw_t, ffn_dim, fmt=dn_fmt, group_size=dn_grp, H_in=h_dn, device=device_str,
+                G_ts=g_dn, alpha_asym=0.50, max_frob_ratio=None,
+            )
             di, dd = di_c.to(dev), dd_c.to(dev)
             dw_tb = dw_t.to(torch.bfloat16)
             del h_dn, g_dn, dw_t, hs_mid_list

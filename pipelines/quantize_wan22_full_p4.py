@@ -300,7 +300,10 @@ def build_wan_dit_full_p4(wan_path: str, umt5_p4_path: str, out_dit: str, device
 
     tm_pmods = [ce_s.time_embedder.linear_1, ce_s.time_embedder.linear_2, ce_s.time_proj]
     opt_tm = torch.optim.AdamW([{"params": [m.log_mul for m in tm_pmods], "lr": 5.0e-3, "weight_decay": 5e-3}])
-    best_tm_v, best_tm_st = float("inf"), None
+    with torch.no_grad():
+        tp_v0 = ce_s.time_proj(ce_s.act_fn(ce_s.time_embedder(tp_v_in).to(torch.bfloat16))).float()
+        best_tm_v = float(((tp_v0 - tproj_v_ref).pow(2).mean() / tproj_v_ref.pow(2).mean()).item())
+    best_tm_st = [(m.q.detach().cpu().clone(), m.log_mul.detach().cpu().clone()) for m in tm_pmods]
     for stp in range(1, 61):
         vg = 0.25 if stp > 6 else 0.0
         for m in tm_pmods:

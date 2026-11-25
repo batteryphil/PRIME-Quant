@@ -27,6 +27,7 @@
 #define DT_Q4_G128 2u
 #define DT_P4_G64  3u
 #define DT_P2_G32  4u
+#define DT_P4_G32  5u
 
 static inline __attribute__((always_inline)) int wave32_sum_i32(int x) {
     int s = sub_group_reduce_add(x);
@@ -46,10 +47,12 @@ static inline __attribute__((always_inline)) float wave32_max_f32(float x) {
     return m;
 }
 
-/* RDNA4/3 Hardware 1-Cycle 4xINT8 Dot Product (`v_dot4_i32_iu8`) with RDNA2 (`gfx1013`) SWAR fallback */
+/* RDNA4/3 (`v_dot4_i32_iu8` / sudot4), RDNA2 (`v_dot4_i32_i8` / sdot4), and `gfx1013` SWAR fallback */
 static inline __attribute__((always_inline)) int swar_dot4_i8(uint w, uint x, int acc) {
-#if defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1030__)
+#if defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
     return __builtin_amdgcn_sudot4(true, (int)w, true, (int)x, acc, false);
+#elif defined(__gfx1030__) || defined(__gfx1011__) || defined(__gfx1012__)
+    return __builtin_amdgcn_sdot4((int)w, (int)x, acc, false);
 #else
     acc = mad24(amd_bfe((int)w,  0u, 8u), amd_bfe((int)x,  0u, 8u), acc);
     acc = mad24(amd_bfe((int)w,  8u, 8u), amd_bfe((int)x,  8u, 8u), acc);
@@ -138,7 +141,7 @@ void k_quant_g128(
     }
 }
 
-/* Standalone 4-Row Wave32 P2_G32 / P4_G64 GEMV Kernel (`out[rows] = W @ x`) */
+/* Standalone 4-Row Wave32 P2_G32 / P4_G64 / P4_G32 GEMV Kernel (`out[rows] = W @ x`) */
 __kernel __attribute__((reqd_work_group_size(256, 1, 1)))
 void k_prime_gemv_4r(
     __global const uint4 * restrict w_u128,
@@ -160,19 +163,22 @@ void k_prime_gemv_4r(
 
     int r0 = ((int)get_group_id(0) * 8 + wid) * 4;
     if (r0 >= rows) return;
+    int r1 = min(r0 + 1, rows - 1);
+    int r2 = min(r0 + 2, rows - 1);
+    int r3 = min(r0 + 3, rows - 1);
 
     float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
     if (dtype_code == DT_P2_G32) {
         ulong stride_u128 = (ulong)(cols >> 6);
         ulong stride_s    = (ulong)(cols >> 5);
         __global const uint4 *wr0 = w_u128 + (ulong)r0 * stride_u128;
-        __global const uint4 *wr1 = wr0 + stride_u128;
-        __global const uint4 *wr2 = wr1 + stride_u128;
-        __global const uint4 *wr3 = wr2 + stride_u128;
+        __global const uint4 *wr1 = w_u128 + (ulong)r1 * stride_u128;
+        __global const uint4 *wr2 = w_u128 + (ulong)r2 * stride_u128;
+        __global const uint4 *wr3 = w_u128 + (ulong)r3 * stride_u128;
         __global const half  *ws0 = w_s_h1 + (ulong)r0 * stride_s;
-        __global const half  *ws1 = ws0 + stride_s;
-        __global const half  *ws2 = ws1 + stride_s;
-        __global const half  *ws3 = ws2 + stride_s;
+        __global const half  *ws1 = w_s_h1 + (ulong)r1 * stride_s;
+        __global const half  *ws2 = w_s_h1 + (ulong)r2 * stride_s;
+        __global const half  *ws3 = w_s_h1 + (ulong)r3 * stride_s;
 
         int n_c64 = cols >> 6;
         for (int c64 = lane; c64 < n_c64; c64 += 32) {
@@ -195,21 +201,22 @@ void k_prime_gemv_4r(
             f2 += sx * ((float)a2 * s2.x + (float)b2 * s2.y);
             f3 += sx * ((float)a3 * s3.x + (float)b3 * s3.y);
         }
-    } else {
+    } else if (dtype_code == DT_P4_G64 || dtype_code == DT_P4_G32) {
         ulong stride_u128 = (ulong)(cols >> 5);
-        ulong stride_s    = (ulong)(cols >> 6);
+        ulong stride_s    = (dtype_code == DT_P4_G32) ? (ulong)(cols >> 5) : (ulong)(cols >> 6);
         __global const uint4 *wr0 = w_u128 + (ulong)r0 * stride_u128;
-        __global const uint4 *wr1 = wr0 + stride_u128;
-        __global const uint4 *wr2 = wr1 + stride_u128;
-        __global const uint4 *wr3 = wr2 + stride_u128;
+        __global const uint4 *wr1 = w_u128 + (ulong)r1 * stride_u128;
+        __global const uint4 *wr2 = w_u128 + (ulong)r2 * stride_u128;
+        __global const uint4 *wr3 = w_u128 + (ulong)r3 * stride_u128;
         __global const half  *ws0 = w_s_h1 + (ulong)r0 * stride_s;
-        __global const half  *ws1 = ws0 + stride_s;
-        __global const half  *ws2 = ws1 + stride_s;
-        __global const half  *ws3 = ws2 + stride_s;
+        __global const half  *ws1 = w_s_h1 + (ulong)r1 * stride_s;
+        __global const half  *ws2 = w_s_h1 + (ulong)r2 * stride_s;
+        __global const half  *ws3 = w_s_h1 + (ulong)r3 * stride_s;
 
         int n_c32 = cols >> 5;
+        int is_g32 = (dtype_code == DT_P4_G32);
         for (int c32 = lane; c32 < n_c32; c32 += 32) {
-            int g64 = c32 >> 1;
+            int s_idx = is_g32 ? c32 : (c32 >> 1);
             uint4 v0 = wr0[c32], v1 = wr1[c32], v2 = wr2[c32], v3 = wr3[c32];
             int a0 = 0, a1 = 0, a2 = 0, a3 = 0;
             uint4 x_lo = x_q_u128[c32 * 2 + 0];
@@ -219,10 +226,10 @@ void k_prime_gemv_4r(
             P4_DOT8_4R(v0.z, v1.z, v2.z, v3.z, x_hi.x, x_hi.y, l_lut, a0, a1, a2, a3);
             P4_DOT8_4R(v0.w, v1.w, v2.w, v3.w, x_hi.z, x_hi.w, l_lut, a0, a1, a2, a3);
             float sx = x_sc[c32 >> 2];
-            f0 += (float)a0 * (sx * vload_half(g64, ws0));
-            f1 += (float)a1 * (sx * vload_half(g64, ws1));
-            f2 += (float)a2 * (sx * vload_half(g64, ws2));
-            f3 += (float)a3 * (sx * vload_half(g64, ws3));
+            f0 += (float)a0 * (sx * vload_half(s_idx, ws0));
+            f1 += (float)a1 * (sx * vload_half(s_idx, ws1));
+            f2 += (float)a2 * (sx * vload_half(s_idx, ws2));
+            f3 += (float)a3 * (sx * vload_half(s_idx, ws3));
         }
     }
 

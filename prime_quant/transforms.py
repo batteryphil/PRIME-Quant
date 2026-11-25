@@ -77,19 +77,32 @@ def apply_swiglu_up_down_balance(
     down_proj: nn.Linear,
     clamp_min: float = 0.35,
     clamp_max: float = 2.0,
+    mode: str = "l2_col",
 ) -> torch.Tensor:
     """
     In-place exact `FP64` SwiGLU intermediate-channel equilibration between `up_proj` (`[ffn, dim]`)
     and `down_proj` (`[dim, ffn]`) for `P2_G32`/`P4_G64` LLMs with dynamic INT8 activations.
-    Returns the applied per-channel scale vector `s`.
+    Returns the applied per-channel scale vector `s` where `up_proj' = up_proj / s` and `down_proj' = down_proj * s`
+    (for `mode="l2_col"`, matching the production Llama-3 pipeline) or `up_proj' = up_proj * s`, `down_proj' = down_proj / s`
+    (for `mode="amax_geom"`).
     """
     w_up = up_proj.weight.data.double()
     w_dn = down_proj.weight.data.double()
-    r_up = w_up.abs().amax(dim=1).clamp(min=1e-6)
-    c_dn = w_dn.abs().amax(dim=0).clamp(min=1e-6)
-    s = torch.sqrt(c_dn / r_up).clamp(clamp_min, clamp_max)
-    up_proj.weight.data.copy_((w_up * s.unsqueeze(1)).to(up_proj.weight.dtype))
-    if up_proj.bias is not None:
-        up_proj.bias.data.copy_((up_proj.bias.data.double() * s).to(up_proj.bias.dtype))
-    down_proj.weight.data.copy_((w_dn / s.unsqueeze(0)).to(down_proj.weight.dtype))
+    if mode == "l2_col":
+        col_n = w_dn.norm(dim=0).clamp(min=1e-12)
+        s = (col_n.median() / col_n).clamp(clamp_min, clamp_max)
+        up_proj.weight.data.copy_((w_up / s.unsqueeze(1)).to(up_proj.weight.dtype))
+        if up_proj.bias is not None:
+            up_proj.bias.data.copy_((up_proj.bias.data.double() / s).to(up_proj.bias.dtype))
+        down_proj.weight.data.copy_((w_dn * s.unsqueeze(0)).to(down_proj.weight.dtype))
+    elif mode == "amax_geom":
+        r_up = w_up.abs().amax(dim=1).clamp(min=1e-6)
+        c_dn = w_dn.abs().amax(dim=0).clamp(min=1e-6)
+        s = torch.sqrt(c_dn / r_up).clamp(clamp_min, clamp_max)
+        up_proj.weight.data.copy_((w_up * s.unsqueeze(1)).to(up_proj.weight.dtype))
+        if up_proj.bias is not None:
+            up_proj.bias.data.copy_((up_proj.bias.data.double() * s).to(up_proj.bias.dtype))
+        down_proj.weight.data.copy_((w_dn / s.unsqueeze(0)).to(down_proj.weight.dtype))
+    else:
+        raise ValueError(f"Unknown SwiGLU balance mode={mode!r}; expected 'l2_col' or 'amax_geom'")
     return s.float()

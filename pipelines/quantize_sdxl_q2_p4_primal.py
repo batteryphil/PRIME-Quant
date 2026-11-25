@@ -204,11 +204,22 @@ def build_sdxl_unet_prime(
         mod = get_submod(pipe.unet, mname)
         w2_pad, _, cols, orig_shape, tap_perm = weight_to_2d_tap_separated(mod)
         hm = hessians_cpu.pop(mname, None)
-        q_c, d_c, w2_deq = gptq_quantize_prime(w2_pad, cols, fmt=fmt, group_size=32, H_in=hm, device=device)
+        q_c, d_c, w2_deq = gptq_quantize_prime(
+            w2_pad, cols, fmt=fmt, group_size=32, H_in=hm, device=device, max_frob_ratio=1.35
+        )
         mod.weight.data.copy_(reconstruct_from_2d(w2_deq[:, :cols], orig_shape, tap_perm, mod.weight.dtype).to(mod.weight.device))
         q_specs_gptq[mname] = (fmt, tap_perm, q_c, d_c)
     gc.collect()
     torch.cuda.empty_cache()
+
+    # Preserve exact FP16 mantissa of frozen unquantized layers (`conv_in`, `conv_out`, `GroupNorm`, etc.)
+    # before casting `unet_stu` to `bfloat16` for stable PRIMAL training.
+    q_pfxs = tuple(f"{m}." for m in q_specs_gptq)
+    orig_fp16_unquant = {
+        pname: p.detach().cpu().clone()
+        for pname, p in pipe.unet.named_parameters()
+        if not pname.startswith(q_pfxs)
+    }
 
     unet_stu = pipe.unet.to(dtype=torch.bfloat16)
     for p in unet_stu.parameters():
@@ -226,6 +237,9 @@ def build_sdxl_unet_prime(
     lm_params = [m.log_mul for m in p_mods.values()]
     opt = torch.optim.AdamW([{"params": lm_params, "lr": 1.5e-3, "weight_decay": 0.0}])
 
+    snap_rng = torch.Generator().manual_seed(9100)
+    snap_perm = torch.randperm(len(snaps_sdxl), generator=snap_rng).tolist()
+    snap_cur = 0
     warmup = 6
     tot_flips = 0
     for step in range(1, primal_steps + 1):
@@ -239,7 +253,11 @@ def build_sdxl_unet_prime(
             m.vote_gain = vg
 
         opt.zero_grad(set_to_none=True)
-        args_c, kw_c, eps_t_c = snaps_sdxl[(step * 5) % len(snaps_sdxl)]
+        if snap_cur >= len(snap_perm):
+            snap_perm = torch.randperm(len(snaps_sdxl), generator=snap_rng).tolist()
+            snap_cur = 0
+        args_c, kw_c, eps_t_c = snaps_sdxl[snap_perm[snap_cur]]
+        snap_cur += 1
         args_d = list(_to_dev_rec(args_c, device, torch.bfloat16))
         kw_d = _to_dev_rec(kw_c, device, torch.bfloat16)
         if args_d and isinstance(args_d[0], torch.Tensor):
@@ -267,8 +285,14 @@ def build_sdxl_unet_prime(
     for mname, pm in p_mods.items():
         _, _, lm = pm.to_live_module(device="cpu")
         set_submod(unet_stu, mname, lm)
+    unet_stu.to("cpu")
+    with torch.no_grad():
+        for pname, orig_t in orig_fp16_unquant.items():
+            parts = pname.split(".")
+            parent = get_submod(unet_stu, ".".join(parts[:-1])) if len(parts) > 1 else unet_stu
+            parent._parameters[parts[-1]] = nn.Parameter(orig_t, requires_grad=False)
     unet_cfg = dict(unet_stu.config)
-    f_bytes = save_prime_safetensors(unet_stu.to("cpu"), out_safetensors, extra_meta={"model": f"SDXL-UNet-{bits}Bit-PRIMAL"})
+    f_bytes = save_prime_safetensors(unet_stu, out_safetensors, extra_meta={"model": f"SDXL-UNet-{bits}Bit-PRIMAL"})
     del unet_stu, pipe, p_mods
     gc.collect()
     torch.cuda.empty_cache()

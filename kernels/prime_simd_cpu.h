@@ -53,6 +53,11 @@ static inline float pq_fp16_to_fp32(uint16_t h) {
 }
 
 #ifdef __AVX2__
+#ifdef __FMA__
+#define PQ_FMADD_PS(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#else
+#define PQ_FMADD_PS(a, b, c) _mm256_add_ps(_mm256_mul_ps((a), (b)), (c))
+#endif
 static inline float pq_hsum256(__m256 v) {
     __m128 l = _mm256_castps256_ps128(v);
     __m128 h = _mm256_extractf128_ps(v, 1);
@@ -87,10 +92,10 @@ static inline float pq_dot_p4_g32_f32(
         __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(p1));
         __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(p1, 8)));
         __m256 bs = _mm256_mul_ps(q0, _mm256_loadu_ps(xb + 0));
-        bs = _mm256_fmadd_ps(q1, _mm256_loadu_ps(xb + 8), bs);
-        bs = _mm256_fmadd_ps(q2, _mm256_loadu_ps(xb + 16), bs);
-        bs = _mm256_fmadd_ps(q3, _mm256_loadu_ps(xb + 24), bs);
-        sum = _mm256_fmadd_ps(_mm256_set1_ps(pq_fp16_to_fp32(d_f16[b])), bs, sum);
+        bs = PQ_FMADD_PS(q1, _mm256_loadu_ps(xb + 8), bs);
+        bs = PQ_FMADD_PS(q2, _mm256_loadu_ps(xb + 16), bs);
+        bs = PQ_FMADD_PS(q3, _mm256_loadu_ps(xb + 24), bs);
+        sum = PQ_FMADD_PS(_mm256_set1_ps(pq_fp16_to_fp32(d_f16[b])), bs, sum);
     }
     return pq_hsum256(sum);
 #elif defined(PQ_USE_NEON) && defined(__aarch64__)
@@ -164,12 +169,42 @@ static inline float pq_dot_p2_g32_f32(
         __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_hi));
         __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_hi, 8)));
         __m256 bs = _mm256_mul_ps(q0, _mm256_loadu_ps(xb + 0));
-        bs = _mm256_fmadd_ps(q1, _mm256_loadu_ps(xb + 8), bs);
-        bs = _mm256_fmadd_ps(q2, _mm256_loadu_ps(xb + 16), bs);
-        bs = _mm256_fmadd_ps(q3, _mm256_loadu_ps(xb + 24), bs);
-        sum = _mm256_fmadd_ps(_mm256_set1_ps(pq_fp16_to_fp32(d_f16[b])), bs, sum);
+        bs = PQ_FMADD_PS(q1, _mm256_loadu_ps(xb + 8), bs);
+        bs = PQ_FMADD_PS(q2, _mm256_loadu_ps(xb + 16), bs);
+        bs = PQ_FMADD_PS(q3, _mm256_loadu_ps(xb + 24), bs);
+        sum = PQ_FMADD_PS(_mm256_set1_ps(pq_fp16_to_fp32(d_f16[b])), bs, sum);
     }
     return pq_hsum256(sum);
+#elif defined(PQ_USE_NEON) && defined(__aarch64__)
+    float32x4_t sum = vdupq_n_f32(0.0f);
+    const uint8x8_t m03 = vdup_n_u8(0x03u);
+    const int8x16_t lut = vld1q_s8(PQ_P2_LUT);
+    for (uint32_t b = 0; b < n_blk; b++) {
+        const float *xb = x + (b << 5);
+        uint8x8_t raw = vld1_u8(q_pack + (b << 3));
+        int8x8_t c0 = vqtbl1_s8(lut, vand_u8(raw, m03));
+        int8x8_t c1 = vqtbl1_s8(lut, vand_u8(vshr_n_u8(raw, 2), m03));
+        int8x8_t c2 = vqtbl1_s8(lut, vand_u8(vshr_n_u8(raw, 4), m03));
+        int8x8_t c3 = vqtbl1_s8(lut, vshr_n_u8(raw, 6));
+        int8x8x2_t z01 = vzip_s8(c0, c1);
+        int8x8x2_t z23 = vzip_s8(c2, c3);
+        int16x4x2_t w01 = vzip_s16(vreinterpret_s16_s8(z01.val[0]), vreinterpret_s16_s8(z23.val[0]));
+        int16x4x2_t w23 = vzip_s16(vreinterpret_s16_s8(z01.val[1]), vreinterpret_s16_s8(z23.val[1]));
+        int16x8_t a0 = vmovl_s8(vreinterpret_s8_s16(w01.val[0]));
+        int16x8_t a1 = vmovl_s8(vreinterpret_s8_s16(w01.val[1]));
+        int16x8_t a2 = vmovl_s8(vreinterpret_s8_s16(w23.val[0]));
+        int16x8_t a3 = vmovl_s8(vreinterpret_s8_s16(w23.val[1]));
+        float32x4_t bs = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a0))), vld1q_f32(xb + 0));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_high_s16(a0))), vld1q_f32(xb + 4));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_low_s16(a1))), vld1q_f32(xb + 8));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_high_s16(a1))), vld1q_f32(xb + 12));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_low_s16(a2))), vld1q_f32(xb + 16));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_high_s16(a2))), vld1q_f32(xb + 20));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_low_s16(a3))), vld1q_f32(xb + 24));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_high_s16(a3))), vld1q_f32(xb + 28));
+        sum = vfmaq_f32(sum, vdupq_n_f32(pq_fp16_to_fp32(d_f16[b])), bs);
+    }
+    return vaddvq_f32(sum);
 #else
     float acc = 0.0f;
     for (uint32_t b = 0; b < n_blk; b++) {
@@ -217,12 +252,42 @@ static inline float pq_dot_q2_g32_f32(
         __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_hi));
         __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_hi, 8)));
         __m256 bs = _mm256_mul_ps(q0, _mm256_loadu_ps(xb + 0));
-        bs = _mm256_fmadd_ps(q1, _mm256_loadu_ps(xb + 8), bs);
-        bs = _mm256_fmadd_ps(q2, _mm256_loadu_ps(xb + 16), bs);
-        bs = _mm256_fmadd_ps(q3, _mm256_loadu_ps(xb + 24), bs);
-        sum = _mm256_fmadd_ps(_mm256_set1_ps(pq_fp16_to_fp32(d_f16[b])), bs, sum);
+        bs = PQ_FMADD_PS(q1, _mm256_loadu_ps(xb + 8), bs);
+        bs = PQ_FMADD_PS(q2, _mm256_loadu_ps(xb + 16), bs);
+        bs = PQ_FMADD_PS(q3, _mm256_loadu_ps(xb + 24), bs);
+        sum = PQ_FMADD_PS(_mm256_set1_ps(pq_fp16_to_fp32(d_f16[b])), bs, sum);
     }
     return pq_hsum256(sum);
+#elif defined(PQ_USE_NEON) && defined(__aarch64__)
+    float32x4_t sum = vdupq_n_f32(0.0f);
+    const uint8x8_t m03 = vdup_n_u8(0x03u);
+    const int8x8_t two = vdup_n_s8(2);
+    for (uint32_t b = 0; b < n_blk; b++) {
+        const float *xb = x + (b << 5);
+        uint8x8_t raw = vld1_u8(q_pack + (b << 3));
+        int8x8_t c0 = vsub_s8(vreinterpret_s8_u8(vand_u8(raw, m03)), two);
+        int8x8_t c1 = vsub_s8(vreinterpret_s8_u8(vand_u8(vshr_n_u8(raw, 2), m03)), two);
+        int8x8_t c2 = vsub_s8(vreinterpret_s8_u8(vand_u8(vshr_n_u8(raw, 4), m03)), two);
+        int8x8_t c3 = vsub_s8(vreinterpret_s8_u8(vshr_n_u8(raw, 6)), two);
+        int8x8x2_t z01 = vzip_s8(c0, c1);
+        int8x8x2_t z23 = vzip_s8(c2, c3);
+        int16x4x2_t w01 = vzip_s16(vreinterpret_s16_s8(z01.val[0]), vreinterpret_s16_s8(z23.val[0]));
+        int16x4x2_t w23 = vzip_s16(vreinterpret_s16_s8(z01.val[1]), vreinterpret_s16_s8(z23.val[1]));
+        int16x8_t a0 = vmovl_s8(vreinterpret_s8_s16(w01.val[0]));
+        int16x8_t a1 = vmovl_s8(vreinterpret_s8_s16(w01.val[1]));
+        int16x8_t a2 = vmovl_s8(vreinterpret_s8_s16(w23.val[0]));
+        int16x8_t a3 = vmovl_s8(vreinterpret_s8_s16(w23.val[1]));
+        float32x4_t bs = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a0))), vld1q_f32(xb + 0));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_high_s16(a0))), vld1q_f32(xb + 4));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_low_s16(a1))), vld1q_f32(xb + 8));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_high_s16(a1))), vld1q_f32(xb + 12));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_low_s16(a2))), vld1q_f32(xb + 16));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_high_s16(a2))), vld1q_f32(xb + 20));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_low_s16(a3))), vld1q_f32(xb + 24));
+        bs = vfmaq_f32(bs, vcvtq_f32_s32(vmovl_s16(vget_high_s16(a3))), vld1q_f32(xb + 28));
+        sum = vfmaq_f32(sum, vdupq_n_f32(pq_fp16_to_fp32(d_f16[b])), bs);
+    }
+    return vaddvq_f32(sum);
 #else
     float acc = 0.0f;
     for (uint32_t b = 0; b < n_blk; b++) {

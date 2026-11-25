@@ -228,6 +228,8 @@ class PrimeLiveModule(nn.Module):
         self.rows = q_pack.shape[0]
         self.cols = cols
         self.pcols = q_pack.shape[1] * (4 if fmt in ("q2_0", "p2_0") else 2)
+        assert d_f16.ndim == 2 and d_f16.shape[0] == self.rows and (self.pcols % d_f16.shape[1] == 0)
+        self.group_size = self.pcols // d_f16.shape[1]
         self.tap_perm = tap_perm
         self.compute_dtype = compute_dtype
         self.conv_kwargs = conv_kwargs or {}
@@ -256,13 +258,26 @@ class PrimeLiveModule(nn.Module):
             self.bias = None
 
     def _apply(self, fn, recurse=True):
+        # Preserve exact FP16 scale mantissa and FP32-protected bias across dtype casts
+        # (e.g., `model.to(torch.bfloat16)`), while still honoring device transfers.
+        orig_d = self.d_f16
+        orig_bias = self.bias
         super()._apply(fn, recurse=recurse)
-        if self.d_f16.dtype != torch.float16:
+        target_dev = self.q_pack.device
+        if not orig_d.is_meta and not self.d_f16.is_meta:
+            if self.d_f16.dtype != torch.float16:
+                self.d_f16 = orig_d if orig_d.device == target_dev else orig_d.to(device=target_dev, dtype=torch.float16)
+        elif self.d_f16.dtype != torch.float16:
             self.d_f16 = self.d_f16.to(torch.float16)
         if self.compute_dtype == torch.float32:
             if self._dtype_anchor.dtype != torch.float32:
-                self._dtype_anchor = nn.Parameter(self._dtype_anchor.data.to(torch.float32), requires_grad=False)
-            if self.bias is not None and self.bias.dtype != torch.float32:
+                self._dtype_anchor = nn.Parameter(
+                    torch.empty(0, device=target_dev, dtype=torch.float32), requires_grad=False
+                )
+            if orig_bias is not None and not orig_bias.is_meta and not self.bias.is_meta:
+                if self.bias.dtype != torch.float32:
+                    self.bias = orig_bias if orig_bias.device == target_dev else orig_bias.to(device=target_dev, dtype=torch.float32)
+            elif self.bias is not None and self.bias.dtype != torch.float32:
                 self.bias = self.bias.to(torch.float32)
         return self
 
@@ -272,9 +287,11 @@ class PrimeLiveModule(nn.Module):
 
     def unpack_weight(self, target_dtype: torch.dtype) -> torch.Tensor:
         qp = self.q_pack
+        G = self.group_size
         if (
             _HAS_TRITON_UNPACK
             and qp.is_cuda
+            and G == 32
             and self.fmt in ("p4_0", "q2_0")
             and target_dtype in (torch.bfloat16, torch.float16, torch.float32)
             and (self.pcols & 31) == 0
@@ -292,7 +309,7 @@ class PrimeLiveModule(nn.Module):
 
         df = self.d_f16.float().unsqueeze(-1)
         lut = _get_byte_lut(qp.device, torch.float32, self.fmt)
-        cv = F.embedding(qp.to(torch.int32), lut).view(self.rows, self.pcols // 32, 32)
+        cv = F.embedding(qp.to(torch.int32), lut).view(self.rows, self.pcols // G, G)
         w2 = (cv * df).to(target_dtype).view(self.rows, self.pcols)
         if self.pcols > self.cols:
             w2 = w2[:, : self.cols]
@@ -305,9 +322,11 @@ class PrimeLiveModule(nn.Module):
             qp_s = self.q_pack.index_select(0, flat)
             df_s = self.d_f16.index_select(0, flat)
             dt_e = self.compute_dtype
+            G = self.group_size
             if (
                 _HAS_TRITON_UNPACK
                 and qp_s.is_cuda
+                and G == 32
                 and self.fmt in ("p4_0", "q2_0")
                 and dt_e in (torch.bfloat16, torch.float16, torch.float32)
                 and (self.pcols & 31) == 0
@@ -321,7 +340,7 @@ class PrimeLiveModule(nn.Module):
                     _unpack_q2_g32_triton[grid](qp_s, df_s, w2, nb, BLOCK_B=32)
             else:
                 lut = _get_byte_lut(qp_s.device, torch.float32, self.fmt)
-                cv = F.embedding(qp_s.to(torch.int32), lut).view(n_sel, self.pcols // 32, 32)
+                cv = F.embedding(qp_s.to(torch.int32), lut).view(n_sel, self.pcols // G, G)
                 w2 = (cv * df_s.float().unsqueeze(-1)).to(dt_e).view(n_sel, self.pcols)
             if self.pcols > self.cols:
                 w2 = w2[:, : self.cols]

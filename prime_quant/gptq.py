@@ -9,14 +9,15 @@ Implements unified Hessian-aware and isotropic multi-ratio quantization across:
 
 Key Algorithmic Properties:
   1. Scale-Invariant Levenberg-Marquardt Hessian Damping + Exact Reverse-Cholesky Identity:
-     `U = flip(solve_triangular(cholesky(flip(H + lambda * diag(H), [0,1])), I), [0,1])`.
+     `U = flip(solve_triangular(cholesky(flip(H + lambda * diag(H), [0,1])), I), [0,1])`,
+     satisfying `U^T U = H_damped^{-1}`.
   2. Optional Teacher-Student Asymmetric Cross-Covariance Drift Correction (`G_ts`):
-     `W_work = W + alpha_asym * W @ H^{-1} (G_ts - H)^T`.
-  3. Exact Group Schur-Complement Metric `P_g = (U_gg U_gg^T)^{-1} = U_gg^{-1} U_gg^{-T}`:
-     Selects optimal signed `FP16` scale across 28 candidate ratios before the Cholesky column sweep,
+     `W_work = W + alpha_asym * W (G_ts - H) (H + lambda_a D)^{-1}`.
+  3. Exact Group Schur-Complement Metric `P_g = (U_gg^T U_gg)^{-1} = U_gg^{-1} U_gg^{-T}`:
+     Selects optimal signed `FP16` scale across candidate ratios before the Cholesky column sweep,
      followed by single-matmul `U_gg^{-1}` closed-form Pass-2 scale polish gated strictly by `loss2 < loss1`.
   4. `<260 MB` VRAM 16K-row streaming path for massive vocabulary tables (`[128256, 4096]`, `[256384, 4096]`).
-  5. Per-Row Monotonic Hessian + Frobenius Safety Gate against optimal multi-ratio RTN (`keep_gptq`).
+  5. Per-Row Monotonic Hessian (+ optional Frobenius) Safety Gate against optimal multi-ratio RTN (`keep_gptq`).
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from __future__ import annotations
 from typing import Optional, Tuple
 import torch
 
-from .codebooks import P2_LUT_LIST, P2_MIDS_LIST, P4_LUT_LIST, encode_q2_g32_fast
+from .codebooks import P2_LUT_LIST, P2_MIDS_LIST, P4_LUT_LIST, Q2_LUT_LIST, encode_q2_g32_fast
 from .live_runtime import dequant_p4_i8_fast
 
 
@@ -39,13 +40,19 @@ def gptq_quantize_prime(
     G_ts: Optional[torch.Tensor] = None,
     alpha_asym: float = 0.0,
     lam_gptq: float = 0.025,
-    max_frob_ratio: float = 1.35,
+    max_frob_ratio: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Quantizes `[rows, pcols]` (`pcols % group_size == 0`) into `(q_cpu, d_fp16_cpu, w_deq_device)`.
       - For `fmt == 'p4_0'`: `q_cpu` is `int8` in `[0..15]`.
       - For `fmt == 'p2_0'`: `q_cpu` is `uint8` in `[0..3]`.
       - For `fmt == 'q2_0'`: `q_cpu` is `int8` in `[-2..+1]`.
+
+    Note on `max_frob_ratio`:
+      - Defaults to `None` (monotonic Hessian error gate only), which is required for 2-bit LLMs where
+        ill-conditioned activation Hessians legitimately trade Frobenius norm (>1.35x) for huge output-MSE wins.
+      - For iterative multi-step Diffusion ODEs / UNets, pass an explicit cap (e.g. `max_frob_ratio=1.35`)
+        or `H_in=None` (isotropic multi-ratio quantization) to bound off-manifold Frobenius drift.
     """
     assert fmt in ("p4_0", "p2_0", "q2_0")
     rows, pcols = w2_pad.shape
@@ -53,17 +60,8 @@ def gptq_quantize_prime(
     assert pcols % G == 0
     n_groups = pcols // G
 
-    if fmt == "q2_0":
-        w_gpu = w2_pad.to(device, dtype=torch.float32).clone()
-        if pcols > cols_real:
-            w_gpu[:, cols_real:] = 0.0
-        q_rtn, d_rtn = encode_q2_g32_fast(w_gpu, device=device)
-        w_rtn = (q_rtn.float().view(rows, n_groups, G) * d_rtn.float().unsqueeze(-1)).reshape(rows, pcols)
-        if pcols > cols_real:
-            w_rtn[:, cols_real:] = 0.0
-        return q_rtn.cpu(), d_rtn.cpu(), w_rtn
-
     is_p2 = fmt == "p2_0"
+    is_q2 = fmt == "q2_0"
     out_q_dtype = torch.uint8 if is_p2 else torch.int8
 
     if H_in is None and rows > 32768:
@@ -84,15 +82,16 @@ def gptq_quantize_prime(
     if pcols > cols_real:
         w_pad_orig[:, cols_real:] = 0.0
 
-    lut = torch.tensor(P2_LUT_LIST if is_p2 else P4_LUT_LIST, device=device, dtype=torch.float32)
-    mids = (
-        torch.tensor(P2_MIDS_LIST, device=device, dtype=torch.float32)
-        if is_p2
-        else 0.5 * (lut[:-1] + lut[1:])
-    )
-    zero_idx = 2 if is_p2 else 8
-
-    if is_p2:
+    if is_q2:
+        lut = torch.tensor(Q2_LUT_LIST, device=device, dtype=torch.float32)
+        mids = torch.tensor([-1.5, -0.5, 0.5], device=device, dtype=torch.float32)
+        zero_idx = 2
+        ratios = [0.68, 0.76, 0.84, 0.92, 1.00, 1.08]
+        alphas = [r / 2.0 for r in ratios] + [-r for r in ratios]
+    elif is_p2:
+        lut = torch.tensor(P2_LUT_LIST, device=device, dtype=torch.float32)
+        mids = torch.tensor(P2_MIDS_LIST, device=device, dtype=torch.float32)
+        zero_idx = 2
         ratios = [0.62, 0.72, 0.81, 0.89, 0.96, 1.03, 1.10]
         alphas = (
             [r / 23.0 for r in ratios]
@@ -101,6 +100,9 @@ def gptq_quantize_prime(
             + [-r / 17.0 for r in ratios]
         )
     else:
+        lut = torch.tensor(P4_LUT_LIST, device=device, dtype=torch.float32)
+        mids = 0.5 * (lut[:-1] + lut[1:])
+        zero_idx = 8
         ratios = [0.76, 0.83, 0.89, 0.94, 0.98, 1.02, 1.06]
         alphas = (
             [r / 127.0 for r in ratios]
@@ -113,49 +115,70 @@ def gptq_quantize_prime(
     s_cand = torch.sign(signed_alphas)
 
     # 1. Multi-ratio clean baseline (chunked so peak VRAM stays < 80 MB even at 44M weights!)
-    xb_all = w_pad_orig.view(-1, G)
-    n_blk = xb_all.shape[0]
-    d_rtn_f = torch.empty((n_blk,), dtype=torch.float16, device=device)
-    q_rtn_f = torch.empty((n_blk, G), dtype=out_q_dtype, device=device)
-    for s0 in range(0, n_blk, 65536):
-        s1 = min(s0 + 65536, n_blk)
-        xb = xb_all[s0:s1]
-        mx0 = xb.abs().amax(dim=1, keepdim=True).unsqueeze(1)
-        nz0 = mx0.squeeze(-1).squeeze(-1) > 0.0
-        dc0 = (mx0.clamp(min=1e-8) * signed_alphas).to(torch.float16).float()
-        xbe = xb.unsqueeze(1)
-        for _ in range(3):
+    if is_q2 and G == 32:
+        q_rtn_val, d_rtn = encode_q2_g32_fast(w_pad_orig, device=device)
+        q_rtn = (q_rtn_val.to(torch.int16) + 2).clamp(0, 3).to(out_q_dtype)
+        w_rtn = (q_rtn_val.float().view(rows, n_groups, G) * d_rtn.float().unsqueeze(-1)).reshape(rows, pcols)
+        if pcols > cols_real:
+            w_rtn[:, cols_real:] = 0.0
+    else:
+        xb_all = w_pad_orig.view(-1, G)
+        n_blk = xb_all.shape[0]
+        d_rtn_f = torch.empty((n_blk,), dtype=torch.float16, device=device)
+        q_rtn_f = torch.empty((n_blk, G), dtype=out_q_dtype, device=device)
+        # For codebooks without an exact 0.0 (such as `p2_0`), mask padded dummy columns (>= cols_real)
+        # out of the RTN scale refinement and MSE selection so padding cannot distort the final group.
+        has_pad_mask = pcols > cols_real
+        if has_pad_mask:
+            col_valid_blk = (torch.arange(pcols, device=device) < cols_real).view(n_groups, G).float()
+        for s0 in range(0, n_blk, 65536):
+            s1 = min(s0 + 65536, n_blk)
+            xb = xb_all[s0:s1]
+            mx0 = xb.abs().amax(dim=1, keepdim=True).unsqueeze(1)
+            nz0 = mx0.squeeze(-1).squeeze(-1) > 0.0
+            dc0 = (mx0.clamp(min=1e-8) * signed_alphas).to(torch.float16).float()
+            xbe = xb.unsqueeze(1)
+            vm = col_valid_blk[torch.arange(s0, s1, device=device) % n_groups].unsqueeze(1) if has_pad_mask else None
+            for _ in range(3):
+                inv0 = torch.where(dc0.abs() > 1e-8, 1.0 / torch.where(dc0.abs() > 1e-8, dc0, torch.ones_like(dc0)), torch.zeros_like(dc0))
+                ic0 = torch.searchsorted(mids, xbe * inv0)
+                qc0 = lut[ic0]
+                if vm is not None:
+                    qc0 = qc0 * vm
+                nm0 = (xbe * qc0).sum(dim=2, keepdim=True)
+                dn0 = (qc0 * qc0).sum(dim=2, keepdim=True).clamp(min=1e-8)
+                dc0 = (s_cand * ((nm0 / dn0) * s_cand).clamp(min=1e-7)).to(torch.float16).float()
             inv0 = torch.where(dc0.abs() > 1e-8, 1.0 / torch.where(dc0.abs() > 1e-8, dc0, torch.ones_like(dc0)), torch.zeros_like(dc0))
             ic0 = torch.searchsorted(mids, xbe * inv0)
             qc0 = lut[ic0]
-            nm0 = (xbe * qc0).sum(dim=2, keepdim=True)
-            dn0 = (qc0 * qc0).sum(dim=2, keepdim=True).clamp(min=1e-8)
-            dc0 = (s_cand * ((nm0 / dn0) * s_cand).clamp(min=1e-7)).to(torch.float16).float()
-        inv0 = torch.where(dc0.abs() > 1e-8, 1.0 / torch.where(dc0.abs() > 1e-8, dc0, torch.ones_like(dc0)), torch.zeros_like(dc0))
-        ic0 = torch.searchsorted(mids, xbe * inv0)
-        qc0 = lut[ic0]
-        err0 = (xbe - dc0 * qc0).pow(2).sum(dim=2)
-        bi0 = err0.argmin(dim=1, keepdim=True)
-        d_rtn_f[s0:s1] = torch.where(nz0, dc0.squeeze(2).gather(1, bi0).squeeze(1), torch.zeros_like(xb[:, 0])).to(torch.float16)
-        q_rtn_f[s0:s1] = torch.where(
-            nz0.unsqueeze(1),
-            ic0.gather(1, bi0.unsqueeze(2).expand(-1, 1, G)).squeeze(1),
-            torch.full_like(xb, zero_idx, dtype=torch.long),
-        ).to(out_q_dtype)
+            if vm is not None:
+                qc0 = qc0 * vm
+            err0 = (xbe - dc0 * qc0).pow(2).sum(dim=2)
+            bi0 = err0.argmin(dim=1, keepdim=True)
+            d_rtn_f[s0:s1] = torch.where(nz0, dc0.squeeze(2).gather(1, bi0).squeeze(1), torch.zeros_like(xb[:, 0])).to(torch.float16)
+            q_sel = ic0.gather(1, bi0.unsqueeze(2).expand(-1, 1, G)).squeeze(1)
+            if vm is not None:
+                q_sel = torch.where(vm.squeeze(1) > 0.5, q_sel, torch.full_like(q_sel, zero_idx))
+            q_rtn_f[s0:s1] = torch.where(
+                nz0.unsqueeze(1),
+                q_sel,
+                torch.full_like(xb, zero_idx, dtype=torch.long),
+            ).to(out_q_dtype)
 
-    d_rtn = d_rtn_f.view(rows, n_groups)
-    q_rtn = q_rtn_f.view(rows, pcols)
-    if not is_p2 and G == 32:
-        w_rtn = dequant_p4_i8_fast(q_rtn, d_rtn.float(), torch.float32)
-    else:
-        w_rtn = (lut[q_rtn.long()].view(rows, n_groups, G) * d_rtn.float().unsqueeze(-1)).view(rows, pcols)
-    if pcols > cols_real:
-        w_rtn[:, cols_real:] = 0.0
+        d_rtn = d_rtn_f.view(rows, n_groups)
+        q_rtn = q_rtn_f.view(rows, pcols)
+        if not is_p2 and not is_q2 and G == 32:
+            w_rtn = dequant_p4_i8_fast(q_rtn, d_rtn.float(), torch.float32)
+        else:
+            w_rtn = (lut[q_rtn.long()].view(rows, n_groups, G) * d_rtn.float().unsqueeze(-1)).view(rows, pcols)
+        if pcols > cols_real:
+            w_rtn[:, cols_real:] = 0.0
 
     if H_in is None or H_in.shape[0] != cols_real:
-        return q_rtn.cpu(), d_rtn.cpu(), w_rtn
+        q_ret = (q_rtn.to(torch.int8) - 2) if is_q2 else q_rtn
+        return q_ret.cpu(), d_rtn.cpu(), w_rtn
 
-    # 2. LM-Damped Hessian + Exact Reverse-Cholesky U = flip(L_rev^{-1})
+    # 2. LM-Damped Hessian + Exact Reverse-Cholesky U = flip(L_rev^{-1}), U^T U = H_damped^{-1}
     H_gpu = H_in.to(device, dtype=torch.float32).clone()
     H_gpu = 0.5 * (H_gpu + H_gpu.t())
     diag_raw = torch.diagonal(H_gpu).clone()
@@ -182,6 +205,9 @@ def gptq_quantize_prime(
             pass
         del h_asym, delta_g
 
+    # Gate target matches the drift-corrected objective (`w_work` when `alpha_asym > 0`, else `w_pad_orig`).
+    w_target = w_work.clone()
+
     if dead.any():
         w_work[:, :cols_real][:, dead] = 0.0
 
@@ -204,7 +230,8 @@ def gptq_quantize_prime(
         except Exception:
             if attempt == 3:
                 del H_pad
-                return q_rtn.cpu(), d_rtn.cpu(), w_rtn
+                q_ret = (q_rtn.to(torch.int8) - 2) if is_q2 else q_rtn
+                return q_ret.cpu(), d_rtn.cpu(), w_rtn
     assert l_rev is not None
     u_chol = torch.flip(
         torch.linalg.solve_triangular(l_rev, torch.eye(pcols, device=device, dtype=torch.float32), upper=False),
@@ -246,11 +273,15 @@ def gptq_quantize_prime(
             d_cand = (mx.clamp(min=1e-8) * signed_alphas).to(torch.float16).float()
             wg_exp = w_g0.unsqueeze(1)
             wg_pg = wg_exp @ p_g
+            g_pad = (ga + G) > cols_real
+            g_vm = (torch.arange(ga, ga + G, device=device) < cols_real).float().view(1, 1, G) if g_pad else None
 
             for _ in range(3):
                 inv_c = torch.where(d_cand.abs() > 1e-8, 1.0 / torch.where(d_cand.abs() > 1e-8, d_cand, torch.ones_like(d_cand)), torch.zeros_like(d_cand))
                 idx_c = torch.searchsorted(mids, wg_exp * inv_c)
                 qc = lut[idx_c]
+                if g_vm is not None:
+                    qc = qc * g_vm
                 num = (wg_pg * qc).sum(dim=2, keepdim=True)
                 den = ((qc @ p_g) * qc).sum(dim=2, keepdim=True).clamp(min=1e-8)
                 d_cand = (s_cand * ((num / den) * s_cand).clamp(min=1e-7)).to(torch.float16).float()
@@ -258,6 +289,8 @@ def gptq_quantize_prime(
             inv_c = torch.where(d_cand.abs() > 1e-8, 1.0 / torch.where(d_cand.abs() > 1e-8, d_cand, torch.ones_like(d_cand)), torch.zeros_like(d_cand))
             idx_c = torch.searchsorted(mids, wg_exp * inv_c)
             qc = lut[idx_c]
+            if g_vm is not None:
+                qc = qc * g_vm
             diff = wg_exp - d_cand * qc
             err_c = (diff @ u_gg_inv).pow(2).sum(dim=2)
             best_idx = err_c.argmin(dim=1, keepdim=True)
@@ -306,26 +339,29 @@ def gptq_quantize_prime(
             w_work[:, b2:] -= err_sb @ u_chol[b1:b2, b2:]
     del u_inv_all
 
-    if not is_p2 and G == 32:
+    if not is_p2 and not is_q2 and G == 32:
         w_gptq = dequant_p4_i8_fast(q_out, d_out.float(), torch.float32)
     else:
         w_gptq = (lut[q_out.long()].view(rows, n_groups, G) * d_out.float().unsqueeze(-1)).view(rows, pcols)
     if pcols > cols_real:
         w_gptq[:, cols_real:] = 0.0
 
-    # 3. Per-row monotonic Hessian + Frobenius gate against clean multi-ratio RTN!
-    dw_g = w_pad_orig - w_gptq
-    dw_r = w_pad_orig - w_rtn
+    # 3. Per-row monotonic Hessian (+ optional Frobenius) gate against clean multi-ratio RTN!
+    dw_g = w_target - w_gptq
+    dw_r = w_target - w_rtn
     hg_err = ((dw_g @ H_pad) * dw_g).sum(dim=1)
     hr_err = ((dw_r @ H_pad) * dw_r).sum(dim=1)
-    fg_err = dw_g.pow(2).sum(dim=1)
-    fr_err = dw_r.pow(2).sum(dim=1)
-    keep_gptq = (hg_err < hr_err) & (fg_err <= max_frob_ratio * fr_err)
+    keep_gptq = hg_err < hr_err
+    if max_frob_ratio is not None:
+        fg_err = dw_g.pow(2).sum(dim=1)
+        fr_err = dw_r.pow(2).sum(dim=1)
+        keep_gptq = keep_gptq & (fg_err <= float(max_frob_ratio) * fr_err)
 
     q_fin = torch.where(keep_gptq.unsqueeze(1), q_out, q_rtn)
     d_fin = torch.where(keep_gptq.unsqueeze(1), d_out, d_rtn)
     w_fin = torch.where(keep_gptq.unsqueeze(1), w_gptq, w_rtn)
     if pcols > cols_real:
         w_fin[:, cols_real:] = 0.0
-    del u_chol, p_all, H_pad, w_work
-    return q_fin.cpu(), d_fin.cpu(), w_fin
+    q_ret = (q_fin.to(torch.int8) - 2) if is_q2 else q_fin
+    del u_chol, p_all, H_pad, w_work, w_target
+    return q_ret.cpu(), d_fin.cpu(), w_fin

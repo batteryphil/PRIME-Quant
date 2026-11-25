@@ -77,13 +77,13 @@ A central empirical finding of **PRIME-Quant** is that **autoregressive Transfor
 Implemented in [`prime_quant/gptq.py`](prime_quant/gptq.py):
 
 1. **Exact Reverse-Cholesky Upper Factor (`9x` faster, `< 1.4e-15` FP64 accuracy):**
-   Given damped input covariance $\tilde{H} = H + \lambda \,\mathrm{diag}(H)$, the upper-triangular inverse Cholesky factor satisfying $U U^\top = \tilde{H}^{-1}$ is obtained without sequential column inversions via:
+   Given damped input covariance $\tilde{H} = H + \lambda \,\mathrm{diag}(H)$, the upper-triangular inverse Cholesky factor satisfying $U^\top U = \tilde{H}^{-1}$ is obtained without sequential column inversions via:
    $$L_{\text{rev}} = \mathrm{cholesky}\!\left(\mathrm{flip}(\tilde{H}, [0,1])\right), \qquad U = \mathrm{flip}\!\left(L_{\text{rev}}^{-1}, [0,1]\right).$$
 2. **Teacher-Student Asymmetric Cross-Covariance Drift Correction (`G_ts`):**
    With $G_{ts} = \frac{1}{N} X_{\text{teacher}}^\top X_{\text{student}}$:
-   $$W_{\text{work}} = W + \alpha_{\text{asym}} \, W (\tilde{H} + \lambda_a D)^{-1} (G_{ts} - H)^\top.$$
+   $$W_{\text{work}} = W + \alpha_{\text{asym}} \, W (G_{ts} - H) (\tilde{H} + \lambda_a D)^{-1}.$$
 3. **Exact Group Schur-Complement Metric ($P_g$) & Pass-2 Scale Polish:**
-   Within each $G$-column block $g$, $P_g = (U_{gg} U_{gg}^\top)^{-1} = U_{gg}^{-1} U_{gg}^{-\top}$ weights candidate signed `FP16` scales across all 28 polarity/clipping ratios before the intra-group error-feedback sweep, followed by closed-form Pass-2 scale polish gated monotonically per row against multi-ratio RTN.
+   Within each $G$-column block $g$, $P_g = (U_{gg}^\top U_{gg})^{-1} = U_{gg}^{-1} U_{gg}^{-\top}$ weights candidate signed `FP16` scales across all 28 polarity/clipping ratios before the intra-group error-feedback sweep, followed by closed-form Pass-2 scale polish gated monotonically per row against multi-ratio RTN.
 
 ### 3.3 Shadowless `PRIMAL` Discrete + Log-Scale Optimization & Top-K/Tail KL
 
