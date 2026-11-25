@@ -600,12 +600,344 @@ def test_scratch_train_p4_p2_and_qat(device):
         assert torch.isfinite(y_qlive).all()
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_prime_live_moe_and_strict_fp32_buffer_roundtrip(device):
+    """Verifies PrimeLiveMoEExperts (T=1 batched Triton decode + T>1 prefill), normed embedding, strict FP32 & buffers."""
+    from prime_quant import PrimeLiveMoEExperts
+
+    class _SoftSwiGLU(nn.Module):
+        def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+            return F.silu(gate) * up
+
+    class _NormedEmb(nn.Embedding):
+        def __init__(self, v: int, d: int):
+            super().__init__(v, d)
+            self.embed_norm = nn.LayerNorm(d)
+
+        def forward(self, idx: torch.Tensor) -> torch.Tensor:
+            return self.embed_norm(super().forward(idx))
+
+    class _DummyExperts(nn.Module):
+        def __init__(self, E: int, H: int, I: int):
+            super().__init__()
+            self.num_experts = E
+            self.hidden_dim = H
+            self.intermediate_dim = I
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, H) * 0.04)
+            self.down_proj = nn.Parameter(torch.randn(E, H, I) * 0.04)
+            self.act_fn = _SoftSwiGLU()
+
+    class _DummyRouter(nn.Module):
+        def __init__(self, E: int, H: int):
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(E, H, dtype=torch.float32) * 0.02)
+            self.register_buffer("e_score_correction_bias", torch.linspace(-0.2, 0.2, E, dtype=torch.float32))
+
+    class _TinyMoEModel(nn.Module):
+        _keep_in_fp32_modules_strict = ["e_score_correction_bias", "mlp.gate.weight"]
+
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = _NormedEmb(64, 64)
+            self.mlp = nn.Module()
+            self.mlp.gate = _DummyRouter(8, 64)
+            self.mlp.experts = _DummyExperts(8, 64, 32)
+
+    torch.manual_seed(2026)
+    m = _TinyMoEModel().to(device)
+    # Quantize embed_tokens -> P4_G32 (preserving embed_norm) and experts -> P2_G32
+    qe, de, _ = gptq_quantize_prime(m.embed_tokens.weight.detach().float(), 64, fmt="p4_0", group_size=32, device=device)
+    live_emb = PrimeLiveModule("embedding", "p4_0", (64, 64), 64, False, pack_p4_u8(qe).to(device), de.to(device), compute_dtype=torch.bfloat16).to(device)
+    live_emb.embed_norm = m.embed_tokens.embed_norm
+    m.embed_tokens = live_emb
+
+    E, H, I = 8, 64, 32
+    q_gu, d_gu, _ = gptq_quantize_prime(m.mlp.experts.gate_up_proj.detach().float().view(E * 2 * I, H), H, fmt="p2_0", group_size=32, device=device)
+    q_dn, d_dn, _ = gptq_quantize_prime(m.mlp.experts.down_proj.detach().float().view(E * H, I), I, fmt="p2_0", group_size=32, device=device)
+    m.mlp.experts = PrimeLiveMoEExperts(
+        fmt="p2_0",
+        num_experts=E,
+        hidden_dim=H,
+        intermediate_dim=I,
+        gu_q=pack_p2_u8(q_gu).view(E, 2 * I, H // 4).to(device),
+        gu_d=d_gu.view(E, 2 * I, H // 32).to(device),
+        dn_q=pack_p2_u8(q_dn).view(E, H, I // 4).to(device),
+        dn_d=d_dn.view(E, H, I // 32).to(device),
+        act_fn=m.mlp.experts.act_fn,
+        compute_dtype=torch.bfloat16,
+    ).to(device)
+
+    with tempfile.TemporaryDirectory() as td:
+        st_path = os.path.join(td, "moe_test.safetensors")
+        save_prime_safetensors(m, st_path)
+        with torch.device("meta"):
+            skel = _TinyMoEModel()
+        load_prime_safetensors(skel, st_path, device=device, compute_dtype=torch.bfloat16)
+
+    # Verify strict FP32 router weight + persistent e_score_correction_bias buffer restored accurately
+    assert skel.mlp.gate.weight.dtype == torch.float32
+    assert skel.mlp.gate.e_score_correction_bias.dtype == torch.float32
+    assert torch.allclose(skel.mlp.gate.e_score_correction_bias, m.mlp.gate.e_score_correction_bias)
+    assert isinstance(skel.mlp.experts, PrimeLiveMoEExperts)
+    assert hasattr(skel.embed_tokens, "embed_norm")
+
+    # Verify exact parity between T=1 fast decode path and T>1 prefill path on loaded MoE
+    idx = torch.tensor([[1, 5, 9]], device=device)
+    x_seq = skel.embed_tokens(idx).squeeze(0)  # [3, 64]
+    top_k_idx = torch.tensor([[0, 3, 5], [1, 2, 7], [0, 4, 6]], device=device)
+    top_k_w = torch.tensor([[0.5, 0.3, 0.2], [0.4, 0.4, 0.2], [0.6, 0.2, 0.2]], device=device, dtype=torch.float32)
+    with torch.no_grad():
+        y_prefill = skel.mlp.experts(x_seq, top_k_idx, top_k_w)
+        y_decode0 = skel.mlp.experts(x_seq[:1], top_k_idx[:1], top_k_w[:1])
+    assert torch.allclose(y_prefill[:1].float(), y_decode0.float(), atol=2e-2, rtol=2e-2)
+
+    # Also verify asymmetric mixed-precision MoE (gate_up=p2_0, down=p4_0) roundtrip & parity
+    q_dn4, d_dn4, _ = gptq_quantize_prime(torch.randn(E * H, I, device=device) * 0.04, I, fmt="p4_0", group_size=32, device=device)
+    skel.mlp.experts = PrimeLiveMoEExperts(
+        fmt="p2_0",
+        dn_fmt="p4_0",
+        num_experts=E,
+        hidden_dim=H,
+        intermediate_dim=I,
+        gu_q=pack_p2_u8(q_gu).view(E, 2 * I, H // 4).to(device),
+        gu_d=d_gu.view(E, 2 * I, H // 32).to(device),
+        dn_q=pack_p4_u8(q_dn4).view(E, H, I // 2).to(device),
+        dn_d=d_dn4.view(E, H, I // 32).to(device),
+        act_fn=m.mlp.experts.act_fn,
+        compute_dtype=torch.bfloat16,
+    ).to(device)
+    with tempfile.TemporaryDirectory() as td2:
+        st_path2 = os.path.join(td2, "moe_asym.safetensors")
+        save_prime_safetensors(skel, st_path2)
+        with torch.device("meta"):
+            skel2 = _TinyMoEModel()
+        load_prime_safetensors(skel2, st_path2, device=device, compute_dtype=torch.bfloat16)
+    assert skel2.mlp.experts.fmt == "p2_0" and skel2.mlp.experts.dn_fmt == "p4_0"
+    with torch.no_grad():
+        ya_pre = skel2.mlp.experts(x_seq, top_k_idx, top_k_w)
+        ya_dec = skel2.mlp.experts(x_seq[:1], top_k_idx[:1], top_k_w[:1])
+    assert torch.allclose(ya_pre[:1].float(), ya_dec.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required for fused Triton GEMV test")
+def test_triton_fused_gemv_exact_parity():
+    """Verifies fused-register Triton GEMV (P4_G32, P2_G32, Q2_G32, bias, non-mult-of-32 cols) vs unpack+F.linear."""
+    torch.manual_seed(2026)
+    for fmt in ("p4_0", "p2_0", "q2_0"):
+        for rows, cols in [(256, 256), (137, 140)]:  # includes non-mult-of-32 cols & non-mult-of-8 rows
+            lin = nn.Linear(cols, rows, bias=True).to("cuda")
+            w2, _, c_real, orig_shape, tap = weight_to_2d_tap_separated(lin, G=32)
+            qc, dc, _ = gptq_quantize_prime(w2, c_real, fmt=fmt, group_size=32, device="cuda")
+            qp = pack_p4_u8(qc) if fmt == "p4_0" else (pack_p2_u8(qc) if fmt == "p2_0" else pack_q2_g32(qc))
+            mod = PrimeLiveModule(
+                "linear", fmt, orig_shape, c_real, tap,
+                qp.to("cuda"), dc.to("cuda"), bias=lin.bias.detach().to("cuda"), compute_dtype=torch.float32,
+            ).to("cuda")
+            x = torch.randn(1, 1, cols, device="cuda", dtype=torch.float32)
+            with torch.no_grad():
+                y_fused = mod(x)
+                y_ref = F.linear(x, mod.unpack_weight(torch.float32), mod.bias.float())
+            max_err = float((y_fused - y_ref).abs().max().item())
+            assert max_err < 1e-4, f"Fused Triton GEMV ({fmt}, {rows}x{cols}) mismatch: {max_err}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required for fused MoE Triton test")
+def test_triton_fused_moe_decode_parity():
+    """Verifies fused MoE gate_up+act and down+reduce Triton kernels across P2/Q2/P4, SoftcappedSwiGLU, SiLU, & masked IDs."""
+    from prime_quant import PrimeLiveMoEExperts
+
+    class _Softcap(nn.Module):
+        def __init__(self, cap: float):
+            super().__init__()
+            self.softcap = cap
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.tanh(x / self.softcap) * self.softcap
+
+    class _SoftcappedSwiGLU(nn.Module):
+        def __init__(self, g_cap: float = 7.0, u_cap: float = 7.0):
+            super().__init__()
+            self.gate_softcap = _Softcap(g_cap)
+            self.up_softcap = _Softcap(u_cap)
+
+        def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+            dt = gate.dtype
+            g, u = gate.float(), up.float()
+            return (self.gate_softcap(g) * torch.sigmoid(g) * self.up_softcap(u)).to(dt)
+
+    torch.manual_seed(2026)
+    E, H, I = 12, 256, 128
+    x2 = torch.randn(2, H, device="cuda", dtype=torch.bfloat16)
+    # Include sentinel expert index `E` (out-of-range) to verify in-kernel masking
+    idx = torch.tensor([[0, 3, 7, E], [1, 2, 5, 9]], device="cuda", dtype=torch.long)
+    wts = torch.tensor([[0.4, 0.3, 0.2, 0.1], [0.25, 0.25, 0.25, 0.25]], device="cuda", dtype=torch.float32)
+
+    w_gu_f = torch.randn(E * 2 * I, H, device="cuda") * 0.08
+    w_dn_f = torch.randn(E * H, I, device="cuda") * 0.08
+
+    for gu_fmt, dn_fmt, act in [
+        ("p2_0", "p2_0", _SoftcappedSwiGLU(7.0, 7.0)),
+        ("p4_0", "p4_0", _SoftcappedSwiGLU(7.0, 7.0)),
+        ("p2_0", "p4_0", _SoftcappedSwiGLU(7.0, 7.0)),
+        ("q2_0", "q2_0", nn.SiLU()),
+    ]:
+        q_gu, d_gu, _ = gptq_quantize_prime(w_gu_f, H, fmt=gu_fmt, group_size=32, device="cuda")
+        q_dn, d_dn, _ = gptq_quantize_prime(w_dn_f, I, fmt=dn_fmt, group_size=32, device="cuda")
+        p_gu = pack_p4_u8(q_gu) if gu_fmt == "p4_0" else (pack_p2_u8(q_gu) if gu_fmt == "p2_0" else pack_q2_g32(q_gu))
+        p_dn = pack_p4_u8(q_dn) if dn_fmt == "p4_0" else (pack_p2_u8(q_dn) if dn_fmt == "p2_0" else pack_q2_g32(q_dn))
+        moe = PrimeLiveMoEExperts(
+            fmt=gu_fmt,
+            dn_fmt=dn_fmt,
+            num_experts=E,
+            hidden_dim=H,
+            intermediate_dim=I,
+            gu_q=p_gu.view(E, 2 * I, -1).to("cuda"),
+            gu_d=d_gu.view(E, 2 * I, H // 32).to("cuda"),
+            dn_q=p_dn.view(E, H, -1).to("cuda"),
+            dn_d=d_dn.view(E, H, I // 32).to("cuda"),
+            act_fn=act,
+            compute_dtype=torch.bfloat16,
+        ).to("cuda")
+        assert moe._fused_act is not None
+        with torch.no_grad():
+            y_prefill = moe(x2, idx, wts)
+            y_decode0 = moe(x2[:1], idx[:1], wts[:1])
+        max_err = float((y_prefill[:1].float() - y_decode0.float()).abs().max().item())
+        assert max_err < 3e-2, f"Fused MoE ({gu_fmt}/{dn_fmt}, {type(act).__name__}) mismatch: {max_err}"
+
+
+def test_inkling2_reasoning_parser_and_loop_guard():
+    """Verifies Inkling-2 reasoning parser and CoT repetition-loop detector."""
+    pipe_dir = os.path.join(REPO_ROOT, "pipelines")
+    if pipe_dir not in sys.path:
+        sys.path.insert(0, pipe_dir)
+    from chat_inkling2_p2 import _detect_token_loop, parse_inkling_output
+
+    raw = (
+        "<|message_model|><|content_thinking|>Step 1: check edge cases.<|end_message|>"
+        "<|message_model|><|content_text|>def f(x): return x + 1<|end_message|><|content_model_end_sampling|>"
+    )
+    th, ans = parse_inkling_output(raw)
+    assert th == "Step 1: check edge cases."
+    assert ans == "def f(x): return x + 1"
+
+    assert not _detect_token_loop(list(range(80)))
+    cycle = list(range(100, 116))
+    assert _detect_token_loop([1, 2, 3] + cycle * 3)
+    # Answer-side severe loop check (min_period=24, max_period=64, min_repeats=5)
+    ans_cycle = list(range(500, 528))
+    assert not _detect_token_loop(ans_cycle * 3, min_period=24, max_period=64, min_repeats=5)
+    assert _detect_token_loop([9, 8, 7] + ans_cycle * 5, min_period=24, max_period=64, min_repeats=5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required for Inkling-2 Triton decode kernels")
+def test_inkling2_fused_triton_decode_kernels():
+    """Verifies exact numerical parity of Inkling-2 ShortConv, MessageGate, AttnRes(Q=1/3/4), and Ring-Buffer DecodeAttn."""
+    pipe_dir = os.path.join(REPO_ROOT, "pipelines")
+    if pipe_dir not in sys.path:
+        sys.path.insert(0, pipe_dir)
+    from inkling2_kernels import (
+        attn_res_step_triton,
+        inkling2_decode_attn_triton,
+        message_gate_triton,
+        router_topk_triton,
+        short_conv1d_step_res_triton,
+        unweighted_rmsnorm_triton,
+    )
+
+    torch.manual_seed(2026)
+    # 1. ShortConv1d
+    x = torch.randn(1, 1, 512, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(512, 4, device="cuda", dtype=torch.float32) * 0.2
+    st1 = torch.randn(1, 512, 4, device="cuda", dtype=torch.float32)
+    st2 = st1.clone()
+    hs_new = torch.cat([st1[:, :, 1:], x.float().transpose(1, 2)], dim=-1)
+    st1.copy_(hs_new)
+    ref_sc = (((hs_new * w.unsqueeze(0)).sum(-1, keepdim=True).transpose(1, 2) + x.float()) / math.sqrt(5.0)).to(torch.bfloat16)
+    tri_sc = short_conv1d_step_res_triton(x, st2, w)
+    assert torch.equal(ref_sc, tri_sc) and torch.equal(st1, st2)
+
+    # 2. AttnRes (Q=3 non-power-of-2, single-pass stage 1)
+    bs = torch.randn(1, 1, 4, 512, device="cuda", dtype=torch.bfloat16)
+    pt = torch.randn(1, 1, 512, device="cuda", dtype=torch.float32)
+    q = torch.randn(3, 512, device="cuda", dtype=torch.float32)
+    st = torch.cat([bs.float(), pt.float().unsqueeze(-2)], dim=-2)
+    st_n = st * torch.rsqrt(st.square().mean(-1, keepdim=True) + 1e-6)
+    sc = torch.einsum("qh,btsh->btqs", q, st_n) * (512 ** -0.5)
+    ref_ar = torch.einsum("btqs,btsh->btqh", torch.softmax(sc, dim=-1), st_n)
+    tri_ar = attn_res_step_triton(bs, pt, q)
+    assert float((ref_ar - tri_ar).abs().max().item()) < 1e-5
+
+    # 3. MessageGate
+    h = torch.randn(1, 1, 512, device="cuda", dtype=torch.float32)
+    m = torch.randn(1, 1, 512, device="cuda", dtype=torch.float32)
+    w_dn = torch.randn(64, 1024, device="cuda", dtype=torch.bfloat16) * 0.05
+    w_fg = torch.randn(512, 64, device="cuda", dtype=torch.float32) * 0.05
+    w_mg = torch.randn(512, 64, device="cuda", dtype=torch.float32) * 0.05
+    hn = (h * torch.rsqrt(h.square().mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+    mn = (m * torch.rsqrt(m.square().mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+    g = F.linear(torch.cat([hn, mn], dim=-1), w_dn).float()
+    ref_mg = (1.0 - torch.tanh(F.linear(g, w_fg))) * h + torch.tanh(F.linear(g, w_mg)) * m
+    tri_mg = message_gate_triton(h, m, w_dn, w_fg, w_mg, 1e-6)
+    assert float((ref_mg - tri_mg).abs().max().item()) < 1e-2
+
+    # 4. Ring-buffer sliding decode attention past window (pos=1100 > 1024)
+    pos = 1100
+    q_s = torch.randn(1, 24, 1, 128, device="cuda", dtype=torch.bfloat16)
+    k_hist = torch.randn(1, 8, pos + 1, 128, device="cuda", dtype=torch.bfloat16)
+    v_hist = torch.randn(1, 8, pos + 1, 128, device="cuda", dtype=torch.bfloat16)
+    rel_s = torch.randn(1, 1, 24, 16, device="cuda", dtype=torch.bfloat16)
+    rel_p = torch.randn(16, 1024, device="cuda", dtype=torch.bfloat16) * 0.1
+    sinks = torch.randn(1, 24, 1, 1, device="cuda", dtype=torch.bfloat16)
+    k_win, v_win = k_hist[:, :, -1024:, :], v_hist[:, :, -1024:, :]
+    rel_d = (1023 - torch.arange(1024, device="cuda")).view(1, 1024)
+    pb = (rel_s @ rel_p).transpose(1, 2).gather(-1, rel_d.expand(1, 24, 1, 1024))
+    k_rep = k_win[:, :, None, :, :].expand(1, 8, 3, 1024, 128).reshape(1, 24, 1024, 128)
+    v_rep = v_win[:, :, None, :, :].expand(1, 8, 3, 1024, 128).reshape(1, 24, 1024, 128)
+    aw = torch.matmul(q_s, k_rep.transpose(2, 3)) * (128 ** -0.5) + pb
+    aw = F.softmax(torch.cat([aw, sinks], dim=-1).float(), dim=-1)[..., :-1].to(torch.bfloat16)
+    ref_a = torch.matmul(aw, v_rep).transpose(1, 2).contiguous()
+
+    k_cache = torch.zeros(1, 8, 1024, 128, device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.zeros(1, 8, 1024, 128, device="cuda", dtype=torch.bfloat16)
+    for t in range(pos - 1023, pos):
+        k_cache[:, :, t & 1023, :] = k_hist[:, :, t, :]
+        v_cache[:, :, t & 1023, :] = v_hist[:, :, t, :]
+    tri_a = inkling2_decode_attn_triton(
+        q_s, k_hist[:, :, pos : pos + 1, :], v_hist[:, :, pos : pos + 1, :],
+        k_cache, v_cache, rel_s, rel_p, sinks, torch.tensor([pos], device="cuda", dtype=torch.long),
+        128 ** -0.5, is_sliding=True,
+    )
+    assert float((ref_a - tri_a).abs().max().item()) < 2e-2
+
+    # 5. Fused TopKRouter select (E=128, top_k=8)
+    r_logits = torch.randn(1, 128, device="cuda", dtype=torch.float32)
+    r_bias = torch.randn(128, device="cuda", dtype=torch.float32) * 0.2
+    r_scores = torch.sigmoid(r_logits)
+    r_idx_ref = torch.topk(r_scores + r_bias, 8, dim=-1, sorted=False).indices
+    r_w_ref = r_scores.gather(1, r_idx_ref)
+    r_w_ref = (r_w_ref / (r_w_ref.sum(dim=-1, keepdim=True) + 1e-20)) * 2.5
+    r_w_tri, r_idx_tri = router_topk_triton(r_logits, r_bias, 8, 2.5)
+    assert torch.equal(torch.sort(r_idx_ref[0]).values, torch.sort(r_idx_tri[0]).values)
+    assert float((torch.sort(r_w_ref[0]).values - torch.sort(r_w_tri[0]).values).abs().max().item()) < 1e-5
+
+    # 6. Fused UnweightedRMSNorm ([1, 1, 8, 128])
+    x_unw = torch.randn(1, 1, 8, 128, device="cuda", dtype=torch.bfloat16)
+    xf_u = x_unw.float()
+    ref_unw = (xf_u * torch.rsqrt(xf_u.square().mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+    tri_unw = unweighted_rmsnorm_triton(x_unw, 1e-6)
+    assert torch.equal(ref_unw, tri_unw)
+
+
 def test_all_pipelines_compile_cleanly():
     pipe_dir = os.path.join(REPO_ROOT, "pipelines")
     for fname in (
         "quantize_wan22_full_p4.py",
         "quantize_llama3_p2_primal.py",
         "quantize_sdxl_q2_p4_primal.py",
+        "quantize_inkling2_p2.py",
+        "inkling2_kernels.py",
+        "chat_inkling2_p2.py",
         "train_tinystories_10m_scratch.py",
     ):
         py_compile.compile(os.path.join(pipe_dir, fname), doraise=True)

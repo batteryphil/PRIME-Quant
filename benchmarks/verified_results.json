@@ -52,6 +52,69 @@
         "v2_100pct_full_p4": 6.01,
         "vram_saved_gb": 15.37
       }
+    },
+    "inkling2_mini_prime_quant_p2_p4": {
+      "architecture": "Thinking Machines Inkling-2-Mini (26.39B total / 3.4B-5.4B effective active, 24 physical layers / 48 logical passes via 3x looped middle layers 6-17, 128 routed top-8 MoE experts, 20 sliding + 4 full GQA 24/8 layers, 23-layer ViT)",
+      "bf16_size_gb": 52.8,
+      "official_nvfp4_mxfp8_size_gb": 20.16,
+      "quantized_parameter_coverage_pct": 99.85,
+      "unquantized_bf16_fp32_mb": 124.6,
+      "maxcomp_p2_all_moe": {
+        "checkpoint_file": "inkling2_mini_p2_maxcomp.safetensors",
+        "recipe": "All 24 MoE expert banks P2_G32 (2.50 bpw) + attention/embed/lm_head/vision P4_G32 (4.50 bpw)",
+        "disk_gb": 8.829,
+        "resident_vram_gb": 8.829,
+        "compression_vs_bf16": 5.98,
+        "rx9060xt_4k_decode_tok_per_sec": 56.23,
+        "eval_1849_toks": {
+          "mean_kld": 0.11384,
+          "top1_agreement_pct": 91.35,
+          "ref_ppl": 2.1416,
+          "q_ppl": 2.2143,
+          "delta_loss": 0.03339,
+          "python_code_kld": 0.04086,
+          "python_code_top1_pct": 95.39,
+          "systems_cpp_kld": 0.0337,
+          "systems_cpp_top1_pct": 96.9
+        }
+      },
+      "loop_top8_p2_p4_hybrid": {
+        "checkpoint_file": "inkling2_mini_p2_looptop8.safetensors",
+        "recipe": "16 MoE expert banks P2_G32 (2.50 bpw) + top-8 looped/boundary MoE layers [5,8,9,11,12,14,15,16] P4_G32 (4.50 bpw) + attention/embed/lm_head/vision P4_G32",
+        "disk_gb": 10.868,
+        "resident_vram_gb": 10.867,
+        "compression_vs_bf16": 4.86,
+        "meta_load_secs": 6.76,
+        "rx9060xt_4k_decode_tok_per_sec": 54.22,
+        "rx9060xt_16k_decode_tok_per_sec": 48.6,
+        "rx9060xt_16k_peak_vram_gb": 15.67,
+        "greedy_24tok_parity_vs_eager": "24/24",
+        "eval_1849_toks": {
+          "mean_kld": 0.0542,
+          "top1_agreement_pct": 93.35,
+          "ref_ppl": 2.1416,
+          "q_ppl": 2.1542,
+          "delta_loss": 0.00586,
+          "python_code_kld": 0.02169,
+          "python_code_top1_pct": 97.5,
+          "systems_cpp_kld": 0.01806,
+          "systems_cpp_top1_pct": 97.61,
+          "math_reasoning_kld": 0.04371,
+          "math_reasoning_top1_pct": 93.59
+        },
+        "adversarial_spreadsheet_dag_arena": {
+          "head_to_head_4500tok_cap": {
+            "prime_quant_stage_a": "6/6 (Iter 3, 5.3 min, 47.7-49.3 tok/s)",
+            "prime_quant_stage_b_15tests": "14/15 (Iter 2, 8.4 min, 46.9-48.1 tok/s)",
+            "official_bf16_24core_hybrid_stage_a": "4/6 (3 iters truncated at 4500 toks, 92.5 min, 2.57-2.62 tok/s)",
+            "speedup_vs_offloaded_bf16": 18.6
+          },
+          "fixed_16k_ctx_8192tok_cap": {
+            "truncations": "0/6 turns (100% finish=stop)",
+            "stage_a": "6/6 (Iter 2, 335-line class AST, 4381 toks)"
+          }
+        }
+      }
     }
   }
 }

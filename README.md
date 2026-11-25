@@ -63,6 +63,16 @@ All benchmarks below were measured on an **AMD Radeon RX 9060 XT (`16 GB` GDDR6,
 | **`shadowless_p4`** (**0 FP32 master**) | **`2.0781`** | **`7.99`** | **`0.00003`** | **`21.54 MB`** (`4.76x`) | **`2.52`** | **`7.98 MB`** | `75.3k tok/s` | `+61.0% / -39.0%` |
 | **`shadowless_p2`** (**0 FP32 master**) | **`2.1527`** | **`8.61`** | **`0.00004`** | **`21.54 MB`** (`4.76x`) | **`2.52`** | **`5.84 MB`** | `76.3k tok/s` | `+49.9% / -50.1%` |
 
+### D. 3-Pass Looped Multimodal MoE — `Inkling-2-Mini` (`26.4B` / `5.4B` Active, `99.85%` Quantized, `100%` on 16 GB GPU)
+- **Setup:** Thinking Machines' `Inkling-2-Mini` (`24` physical layers, `3x`-looped middle core `L6..17` = `48` logical passes, `128` top-8 experts/layer, `23`-layer ViT; `52.8 GB` BF16 / `20.16 GB` official NVFP4+MXFP8) compressed with [`pipelines/quantize_inkling2_p2.py`](pipelines/quantize_inkling2_p2.py) and executed 100% resident on an **RX 9060 XT (`16 GB`)** via pure-Triton L0-LUT `P2_G32`/`P4_G32` GEMV + parallel-K FP32 MoE + fused Inkling-2 decode kernels ([`pipelines/inkling2_kernels.py`](pipelines/inkling2_kernels.py)) + single-HIP-graph runner ([`pipelines/chat_inkling2_p2.py`](pipelines/chat_inkling2_p2.py)). Only `0.15%` (`124.6 MB`: rank-64 `message_gate`, MoE routers, short-conv/sink/norms) stays BF16/FP32.
+
+| Variant | Size / VRAM | Compression vs BF16 | Mean KLD (`1,849` toks) | Top-1 Agree (Overall / Python / C++) | Decode (`4K` / `16K` ctx) | Adversarial 15-Test DAG Arena |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Official Unquantized `BF16`** *(24-core + GPU hybrid)* | `52.8 GB` *(12.1G GPU + 40.7G RAM)* | `1.00x` | `0.0000` *(PPL `2.1416`)* | `100%` | `2.62 tok/s` *(offload)* | `4/6` Stage A *(92.5 min, 4.5K cap)* |
+| **Official `NVFP4+MXFP8`** *(Blackwell / 32 GB+ rec.)* | `20.16 GB` | `2.62x` | — | — | *OOM on 16 GB* | — |
+| **`PRIME-Quant maxcomp`** *(all 24 MoE `P2_G32`)* | **`8.83 GB`** *(100% GPU)* | **`5.98x`** | `0.1138` *(PPL `2.2143`)* | `91.35%` / `95.39%` / `96.90%` | **`56.23 tok/s`** (`4K`) | Fits 12 GB GPUs |
+| **`PRIME-Quant loop_top8`** *(16 MoE `P2` + top-8 `P4`)* | **`10.87 GB`** *(100% GPU)* | **`4.86x`** | **`0.0542`** *(PPL `2.1542`)* | **`93.35%` / `97.50%` / `97.61%`** | **`54.22` / `48.6 tok/s`** | **`6/6` + `14/15`** *(13.8 min; `0/6` trunc @ 16K)* |
+
 ---
 
 ## 3. Core Mathematical Formulation & Regime Guide
@@ -125,11 +135,14 @@ PRIME-Quant/
 │   ├── quantize_llama3_p2_primal.py   # End-to-end Llama-3 8B -> 2.75 GiB STH3 v2 P2_G32 + PRIMAL
 │   ├── quantize_wan22_full_p4.py      # End-to-end 100% Full P4_0 Wan 2.2 TI2V-5B + UMT5-XXL builder
 │   ├── quantize_sdxl_q2_p4_primal.py  # End-to-end 2-bit Q2_G32 / 4-bit P4_G32 SDXL UNet builder
+│   ├── quantize_inkling2_p2.py        # End-to-end Inkling-2-Mini 26.4B MoE -> 8.83 GB / 10.87 GB P2/P4
+│   ├── inkling2_kernels.py            # Fused Triton decode kernels (ShortConv, MsgGate, AttnRes, DecodeAttn)
+│   ├── chat_inkling2_p2.py            # Single-HIP-Graph 52-56 tok/s Inkling-2-Mini inference & chat runner
 │   └── train_tinystories_10m_scratch.py # 10M TinyStories BF16 vs QAT vs Shadowless P4/P2 benchmark
 ├── benchmarks/
-│   └── verified_results.json          # Verified PPL, SNR, PSNR/SSIM, VRAM & tok/s metrics
+│   └── verified_results.json          # Verified PPL, SNR, KLD, PSNR/SSIM, VRAM & tok/s metrics
 ├── tests/
-│   └── test_prime_quant.py            # Unit, Triton GPU, SafeTensors meta, PRIMAL, Scratch & SIMD tests
+│   └── test_prime_quant.py            # Unit, Triton GPU, SafeTensors meta, PRIMAL, Scratch, MoE & SIMD tests
 ├── pyproject.toml
 └── LICENSE
 ```
@@ -192,4 +205,20 @@ TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python pipelines/train_tinystories_10m
     --out-dir ./tinystories_10m_out \
     --steps 2000 \
     --eval-every 500
+```
+
+### 5. Quantize & Run `Inkling-2-Mini` (`26.4B` MoE -> `8.83 GB` / `10.87 GB`, `52-56 tok/s` on 16 GB GPU)
+```bash
+# Quantize (loop_top8 hybrid: 10.87 GB VRAM, 0.0542 KLD, 97.5% Python Top-1)
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python pipelines/quantize_inkling2_p2.py \
+    --model-path /path/to/Inkling-2-Mini \
+    --out-safetensors ./inkling2_mini_p2_looptop8.safetensors \
+    --protect-layers 5,8,9,11,12,14,15,16
+
+# Run 100% on 16 GB GPU (single HIP/CUDA graph, up to 16K context)
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python pipelines/chat_inkling2_p2.py \
+    --src-model /path/to/Inkling-2-Mini \
+    --checkpoint ./inkling2_mini_p2_looptop8.safetensors \
+    --max-cache-len 16384 --max-new-tokens 8192 --max-thinking-tokens 900 \
+    --interactive
 ```

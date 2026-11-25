@@ -28,6 +28,7 @@ from .codebooks import (
 )
 from .gptq import gptq_quantize_prime
 from .live_runtime import (
+    PrimeLiveMoEExperts,
     PrimeLiveModule,
     dequant_p4_i8_fast,
     get_submod,
@@ -83,6 +84,7 @@ __all__ = [
     "apply_swiglu_up_down_balance",
     "gptq_quantize_prime",
     "PrimeLiveModule",
+    "PrimeLiveMoEExperts",
     "dequant_p4_i8_fast",
     "weight_to_2d_tap_separated",
     "reconstruct_from_2d",
