@@ -52,6 +52,7 @@ from prime_quant import (  # noqa: E402
     gptq_quantize_prime,
     load_prime_safetensors,
     pack_p4_u8,
+    quantize_pack_prime_fast,
     save_prime_safetensors,
     set_submod,
     weight_to_2d_tap_separated,
@@ -119,9 +120,9 @@ def build_umt5_full_p4(wan_path: str, out_umt5: str, device: str = "cuda") -> Di
         te_out = UMT5EncoderModel(te_cfg)
     enc_cfg = copy.deepcopy(te_out.encoder.config)
 
-    print("[Stage A] Quantizing UMT5 `shared` [256384, 4096] -> V3_P4_0 (16K-row streaming)...", flush=True)
+    print("[Stage A] Quantizing UMT5 `shared` [256384, 4096] -> V3_P4_0 (fused GPU quant+pack)...", flush=True)
     shared_w = reader.get("shared.weight")
-    q_sh, d_sh, _ = gptq_quantize_prime(shared_w.float(), 4096, fmt="p4_0", group_size=32, H_in=None, device=device)
+    qp_sh, d_sh, _, _ = quantize_pack_prime_fast(shared_w, 4096, fmt="p4_0", group_size=32, device=device)
     del shared_w
     sh_live = PrimeLiveModule(
         op_kind="embedding",
@@ -129,7 +130,7 @@ def build_umt5_full_p4(wan_path: str, out_umt5: str, device: str = "cuda") -> Di
         orig_shape=(te_cfg.vocab_size, te_cfg.d_model),
         cols=te_cfg.d_model,
         tap_perm=False,
-        q_pack=pack_p4_u8(q_sh),
+        q_pack=qp_sh,
         d_f16=d_sh,
         compute_dtype=torch.bfloat16,
     )
@@ -153,7 +154,7 @@ def build_umt5_full_p4(wan_path: str, out_umt5: str, device: str = "cuda") -> Di
 
         for mn, m in list(blk.named_modules()):
             if isinstance(m, nn.Linear):
-                qc, dc, _ = gptq_quantize_prime(m.weight.data.float(), m.weight.shape[1], fmt="p4_0", group_size=32, H_in=None, device=device)
+                qp, dc, _, _ = quantize_pack_prime_fast(m.weight.data, m.weight.shape[1], fmt="p4_0", group_size=32, device=device)
                 c_dt = torch.float32 if mn.endswith(".wo") else torch.bfloat16
                 lm = PrimeLiveModule(
                     op_kind="linear",
@@ -161,7 +162,7 @@ def build_umt5_full_p4(wan_path: str, out_umt5: str, device: str = "cuda") -> Di
                     orig_shape=tuple(m.weight.shape),
                     cols=m.weight.shape[1],
                     tap_perm=False,
-                    q_pack=pack_p4_u8(qc),
+                    q_pack=qp,
                     d_f16=dc,
                     compute_dtype=c_dt,
                 )
@@ -405,9 +406,10 @@ def build_wan_dit_full_p4(wan_path: str, umt5_p4_path: str, out_dit: str, device
 
         for mn, m in list(blk.named_modules()):
             if isinstance(m, nn.Linear):
-                wf = m.weight.data.float()
-                qc, dc, w_deq = gptq_quantize_prime(wf, wf.shape[1], fmt="p4_0", group_size=32, H_in=None, device=device)
-                w_snrs.append(snr_db(wf, w_deq))
+                qp, dc, sig_sq, err_sq = quantize_pack_prime_fast(
+                    m.weight.data, m.weight.shape[1], fmt="p4_0", group_size=32, device=device
+                )
+                w_snrs.append(10.0 * math.log10(max(sig_sq, 1e-30) / max(err_sq, 1e-30)))
                 bt = m.bias.detach().to(torch.bfloat16) if m.bias is not None else None
                 lm = PrimeLiveModule(
                     op_kind="linear",
@@ -415,7 +417,7 @@ def build_wan_dit_full_p4(wan_path: str, umt5_p4_path: str, out_dit: str, device
                     orig_shape=tuple(m.weight.shape),
                     cols=m.weight.shape[1],
                     tap_perm=False,
-                    q_pack=pack_p4_u8(qc),
+                    q_pack=qp,
                     d_f16=dc,
                     bias=bt,
                     compute_dtype=torch.bfloat16,
@@ -432,14 +434,14 @@ def build_wan_dit_full_p4(wan_path: str, umt5_p4_path: str, out_dit: str, device
     with torch.device("cpu"):
         po_m = nn.Linear(3072, 192)
     po_m.load_state_dict(reader.sub_dict("proj_out."), strict=True)
-    q_po, d_po, _ = gptq_quantize_prime(po_m.weight.data.float(), 3072, fmt="p4_0", group_size=32, H_in=None, device=device)
+    qp_po, d_po, _, _ = quantize_pack_prime_fast(po_m.weight.data, 3072, fmt="p4_0", group_size=32, device=device)
     dit_out.proj_out = PrimeLiveModule(
         op_kind="linear",
         fmt="p4_0",
         orig_shape=(192, 3072),
         cols=3072,
         tap_perm=False,
-        q_pack=pack_p4_u8(q_po),
+        q_pack=qp_po,
         d_f16=d_po,
         bias=po_m.bias.detach().to(torch.bfloat16),
         compute_dtype=torch.bfloat16,

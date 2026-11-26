@@ -26,7 +26,8 @@ from .codebooks import (
     unpack_p4_u8,
     unpack_q2_g32,
 )
-from .gptq import gptq_quantize_prime
+from .gptq import gptq_quantize_prime, prepare_gptq_hessian
+from .hip_quant import has_hip_quant, quantize_pack_prime_fast
 from .live_runtime import (
     PrimeLiveMoEExperts,
     PrimeLiveModule,
@@ -83,6 +84,9 @@ __all__ = [
     "apply_mha_vo_hadamard",
     "apply_swiglu_up_down_balance",
     "gptq_quantize_prime",
+    "prepare_gptq_hessian",
+    "has_hip_quant",
+    "quantize_pack_prime_fast",
     "PrimeLiveModule",
     "PrimeLiveMoEExperts",
     "dequant_p4_i8_fast",

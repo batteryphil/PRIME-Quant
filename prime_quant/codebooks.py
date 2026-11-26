@@ -68,6 +68,12 @@ def pack_p2_u8(q_idx_u8: torch.Tensor) -> torch.Tensor:
     """Packs `[rows, cols]` 2-bit indices `0..3` into `[rows, cols // 4]` `uint8` (`c0 | c1<<2 | c2<<4 | c3<<6`)."""
     assert q_idx_u8.ndim == 2 and (q_idx_u8.shape[1] % 4 == 0)
     u = q_idx_u8.to(torch.uint8).contiguous()
+    if u.is_cuda:
+        from .hip_quant import get_hip_quant_ext
+
+        ext = get_hip_quant_ext()
+        if ext is not None:
+            return ext.prime_pack_u8_hip(u, 0, False)
     return (u[:, 0::4] | (u[:, 1::4] << 2) | (u[:, 2::4] << 4) | (u[:, 3::4] << 6)).contiguous()
 
 
@@ -84,6 +90,12 @@ def unpack_p2_u8(packed_u8: torch.Tensor) -> torch.Tensor:
 
 def pack_q2_g32(q_int8: torch.Tensor) -> torch.Tensor:
     """Packs `q in {-2, -1, 0, +1}` `[rows, pcols]` into `[rows, pcols // 4]` `uint8`."""
+    if q_int8.is_cuda and q_int8.dtype == torch.int8:
+        from .hip_quant import get_hip_quant_ext
+
+        ext = get_hip_quant_ext()
+        if ext is not None:
+            return ext.prime_pack_u8_hip(q_int8.contiguous(), 2, True)
     u = (q_int8.to(torch.int16) + 2).clamp(0, 3).to(torch.uint8)
     return pack_p2_u8(u)
 
@@ -97,6 +109,12 @@ def pack_p4_u8(q_idx: torch.Tensor) -> torch.Tensor:
     """Packs `[rows, pcols]` 4-bit indices `0..15` into `[rows, pcols // 2]` `uint8` (`lo | hi<<4`)."""
     assert q_idx.ndim == 2 and (q_idx.shape[1] % 2 == 0)
     u = q_idx.clamp(0, 15).to(torch.uint8).contiguous()
+    if u.is_cuda:
+        from .hip_quant import get_hip_quant_ext
+
+        ext = get_hip_quant_ext()
+        if ext is not None:
+            return ext.prime_pack_u8_hip(u, 1, False)
     return (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
 
 
@@ -117,6 +135,16 @@ def encode_q2_g32_fast(w2_pad: torch.Tensor, device: str = "cuda") -> Tuple[torc
     """
     rows, pcols = w2_pad.shape
     assert pcols % 32 == 0
+    if torch.cuda.is_available() and str(device).startswith("cuda"):
+        from .hip_quant import get_hip_quant_ext
+
+        ext = get_hip_quant_ext()
+        if ext is not None:
+            src_dt = w2_pad.dtype if w2_pad.dtype in (torch.float32, torch.bfloat16, torch.float16) else torch.float32
+            w_dev = w2_pad if (w2_pad.is_cuda and w2_pad.dtype == src_dt) else w2_pad.to(device=device, dtype=src_dt)
+            q_out, d_out, _ = ext.prime_rtn_quant_unpacked_hip(w_dev, int(pcols), 2, 32, False, True, None, 1)
+            return q_out, d_out
+
     xb_all = w2_pad.reshape(-1, 32)
     n_blk = xb_all.shape[0]
     ratios = [0.68, 0.76, 0.84, 0.92, 1.00, 1.08]

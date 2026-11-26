@@ -420,33 +420,41 @@ class PrimeQATLinear(nn.Module):
     def _quant_ste(self, w: torch.Tensor) -> torch.Tensor:
         with torch.no_grad(), torch.amp.autocast(device_type=w.device.type, enabled=False):
             G = self.group_size
-            wb = w.float().view(self.out_features, self.in_features // G, G)
-            mx = wb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
-            cands = torch.cat(
-                [
-                    mx / self.max_neg,
-                    -mx / self.max_neg,
-                    (0.88 * mx) / self.max_neg,
-                    -(0.88 * mx) / self.max_neg,
-                ],
-                dim=-1,
-            )
-            wbe = wb.unsqueeze(2)
-            dc = cands.unsqueeze(-1).to(torch.float16).float()
-            s_c = torch.sign(dc)
-            for _ in range(2):
+            ext = None
+            if w.is_cuda and (G == 32 or (G == 64 and self.fmt == "p4_0")):
+                from .hip_quant import FMT_TO_ID, get_hip_quant_ext
+
+                ext = get_hip_quant_ext()
+            if ext is not None:
+                wq = ext.prime_qat_ste_hip(w, int(FMT_TO_ID[self.fmt]), int(G)).to(w.dtype)
+            else:
+                wb = w.float().view(self.out_features, self.in_features // G, G)
+                mx = wb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+                cands = torch.cat(
+                    [
+                        mx / self.max_neg,
+                        -mx / self.max_neg,
+                        (0.88 * mx) / self.max_neg,
+                        -(0.88 * mx) / self.max_neg,
+                    ],
+                    dim=-1,
+                )
+                wbe = wb.unsqueeze(2)
+                dc = cands.unsqueeze(-1).to(torch.float16).float()
+                s_c = torch.sign(dc)
+                for _ in range(2):
+                    inv = torch.where(dc.abs() > 1e-8, 1.0 / torch.where(dc.abs() > 1e-8, dc, torch.ones_like(dc)), torch.zeros_like(dc))
+                    qc = self.lut[torch.searchsorted(self.mids, wbe * inv)]
+                    nm = (wbe * qc).sum(dim=-1, keepdim=True)
+                    dn = (qc * qc).sum(dim=-1, keepdim=True).clamp(min=1e-8)
+                    dc = (s_c * ((nm / dn) * s_c).clamp(min=1e-7)).to(torch.float16).float()
                 inv = torch.where(dc.abs() > 1e-8, 1.0 / torch.where(dc.abs() > 1e-8, dc, torch.ones_like(dc)), torch.zeros_like(dc))
                 qc = self.lut[torch.searchsorted(self.mids, wbe * inv)]
-                nm = (wbe * qc).sum(dim=-1, keepdim=True)
-                dn = (qc * qc).sum(dim=-1, keepdim=True).clamp(min=1e-8)
-                dc = (s_c * ((nm / dn) * s_c).clamp(min=1e-7)).to(torch.float16).float()
-            inv = torch.where(dc.abs() > 1e-8, 1.0 / torch.where(dc.abs() > 1e-8, dc, torch.ones_like(dc)), torch.zeros_like(dc))
-            qc = self.lut[torch.searchsorted(self.mids, wbe * inv)]
-            err = (wbe - dc * qc).pow(2).sum(dim=-1)
-            bi = err.argmin(dim=-1, keepdim=True)
-            d_best = dc.squeeze(-1).gather(-1, bi)
-            q_best = qc.gather(2, bi.unsqueeze(-1).expand(-1, -1, 1, G)).squeeze(2)
-            wq = (q_best * d_best).view_as(w).to(w.dtype)
+                err = (wbe - dc * qc).pow(2).sum(dim=-1)
+                bi = err.argmin(dim=-1, keepdim=True)
+                d_best = dc.squeeze(-1).gather(-1, bi)
+                q_best = qc.gather(2, bi.unsqueeze(-1).expand(-1, -1, 1, G)).squeeze(2)
+                wq = (q_best * d_best).view_as(w).to(w.dtype)
         return w + (wq - w).detach()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

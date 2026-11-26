@@ -39,6 +39,12 @@ from .live_runtime import PrimeLiveModule, dequant_p4_i8_fast, reconstruct_from_
 
 def sim_x_int8_group128(x_f32: torch.Tensor, group_size: int = 128) -> torch.Tensor:
     """Exact runtime dynamic Group-128 INT8 activation quantization matching Wave32 OpenCL `k_quant_g128`."""
+    if x_f32.is_cuda and group_size == 128 and (x_f32.numel() % 128 == 0):
+        from .hip_quant import get_hip_quant_ext
+
+        ext = get_hip_quant_ext()
+        if ext is not None:
+            return ext.sim_x_int8_g128_hip(x_f32)
     orig_shape = x_f32.shape
     xg = x_f32.reshape(-1, group_size)
     amax = xg.abs().amax(dim=-1, keepdim=True)

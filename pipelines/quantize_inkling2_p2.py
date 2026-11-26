@@ -56,10 +56,13 @@ from prime_quant import (
     load_prime_safetensors,
     pack_p2_u8,
     pack_p4_u8,
+    prepare_gptq_hessian,
+    quantize_pack_prime_fast,
     save_prime_safetensors,
     set_submod,
     weight_to_2d_tap_separated,
 )
+from prime_quant.hip_quant import FMT_TO_ID, get_hip_quant_ext
 from prime_quant.live_runtime import _get_fp32_patterns, _is_fp32_protected
 
 EVAL_CODE_TEXT = """\
@@ -312,6 +315,35 @@ def quantize_chunk_diag_weighted(
     is_p2 = fmt == "p2_0"
     out_q_dtype = torch.uint8 if is_p2 else torch.int8
 
+    hip_ext = (
+        get_hip_quant_ext()
+        if (torch.cuda.is_available() and str(device).startswith("cuda") and (G == 32 or (G == 64 and fmt == "p4_0")))
+        else None
+    )
+    if hip_ext is not None:
+        fmt_id = FMT_TO_ID[fmt]
+        w_g_flat = w_chunk.reshape(n_e * rows, cols).to(device=device, dtype=torch.float32)
+        h_dev = h_diag_chunk.to(device=device, dtype=torch.float32).contiguous()
+        q_rtn_dev, d_rtn_dev, w_rtn_dev = hip_ext.prime_rtn_quant_unpacked_hip(
+            w_g_flat, int(cols), int(fmt_id), int(G), True, False, None, 1
+        )
+        q_w, d_w, w_w = hip_ext.prime_rtn_quant_unpacked_hip(
+            w_g_flat, int(cols), int(fmt_id), int(G), True, False, h_dev, int(rows)
+        )
+        hd_row = h_dev.unsqueeze(1).expand(n_e, rows, cols).reshape(n_e * rows, cols)
+        dw_w = w_g_flat - w_w
+        dw_r = w_g_flat - w_rtn_dev
+        err_w_h = (dw_w.pow(2) * hd_row).sum(dim=1)
+        err_r_h = (dw_r.pow(2) * hd_row).sum(dim=1)
+        keep = err_w_h < err_r_h
+        if max_frob_ratio is not None:
+            keep = keep & (dw_w.pow(2).sum(dim=1) <= float(max_frob_ratio) * dw_r.pow(2).sum(dim=1))
+        q_fin = torch.where(keep.unsqueeze(1), q_w, q_rtn_dev)
+        d_fin = torch.where(keep.unsqueeze(1), d_w, d_rtn_dev)
+        w_fin = torch.where(keep.unsqueeze(1), w_w, w_rtn_dev)
+        del w_g_flat, h_dev, hd_row, dw_w, dw_r, q_rtn_dev, d_rtn_dev, w_rtn_dev, q_w, d_w, w_w
+        return q_fin.cpu(), d_fin.cpu(), w_fin
+
     w_flat = w_chunk.reshape(n_e * rows, cols)
     q_rtn, d_rtn, w_rtn = gptq_quantize_prime(w_flat, cols, fmt=fmt, group_size=G, H_in=None, device=device)
 
@@ -404,13 +436,29 @@ def quantize_3d_experts_bank(
     Quantizes a 3D MoE tensor `[E, rows, cols]` in batched GPU chunks:
       - If `H_shared` (`[cols, cols]`) is provided: runs full Schur-Metric Cholesky-GPTQ.
       - Else if `h_diag_per_expert` (`[E, cols]`) is provided: runs batched per-expert diagonal-Hessian Lloyd-Max.
-      - Else: runs isotropic multi-ratio Lloyd-Max (`H_in=None`).
+      - Else: runs fused GPU isotropic multi-ratio Lloyd-Max + bit-pack + exact FP64 SNR (`quantize_pack_prime_fast`).
     """
     E, rows, cols = w_3d.shape
     assert cols % group_size == 0, f"cols={cols} must be divisible by group_size={group_size}"
     pack_div = 4 if fmt in ("p2_0", "q2_0") else 2
+    n_groups = cols // group_size
+
+    # Zero-copy fused data-free fast path: BF16/FP16 -> packed uint8 + fp16 scales + exact FP64 SNR on GPU!
+    if H_shared is None and h_diag_per_expert is None:
+        qp_flat, d_flat, sig_sq, err_sq = quantize_pack_prime_fast(
+            w_3d.reshape(E * rows, cols), cols, fmt=fmt, group_size=group_size, device=device
+        )
+        snr_db = 10.0 * math.log10(max(sig_sq, 1e-30) / max(err_sq, 1e-30))
+        return qp_flat.view(E, rows, cols // pack_div), d_flat.view(E, rows, n_groups), snr_db
+
     q_pack = torch.empty((E, rows, cols // pack_div), dtype=torch.uint8, device="cpu")
-    d_f16 = torch.empty((E, rows, cols // group_size), dtype=torch.float16, device="cpu")
+    d_f16 = torch.empty((E, rows, n_groups), dtype=torch.float16, device="cpu")
+
+    precomp_h = (
+        prepare_gptq_hessian(H_shared, cols, cols, group_size=group_size, device=device)
+        if (H_shared is not None and h_diag_per_expert is None)
+        else None
+    )
 
     sig_sq = 0.0
     err_sq = 0.0
@@ -439,6 +487,7 @@ def quantize_3d_experts_bank(
                 H_in=H_shared,
                 device=device,
                 max_frob_ratio=max_frob_ratio if H_shared is not None else None,
+                precomputed_hessian=precomp_h,
             )
             w_ref = w_chunk.to(device=device, dtype=torch.float32)
         sig_sq += float(w_ref.pow(2).sum().item())
@@ -447,8 +496,9 @@ def quantize_3d_experts_bank(
 
         qp = pack_p2_u8(qc) if fmt == "p2_0" else pack_p4_u8(qc)
         q_pack[e0:e1].copy_(qp.view(n_e, rows, cols // pack_div))
-        d_f16[e0:e1].copy_(dc.view(n_e, rows, cols // group_size))
+        d_f16[e0:e1].copy_(dc.view(n_e, rows, n_groups))
 
+    del precomp_h
     snr_db = 10.0 * math.log10(max(sig_sq, 1e-30) / max(err_sq, 1e-30))
     return q_pack, d_f16, snr_db
 
@@ -463,15 +513,26 @@ def quantize_linear_or_emb(
     max_frob_ratio: Optional[float] = 1.35,
 ) -> Tuple[PrimeLiveModule, float]:
     w2, rows, cols, orig_shape, tap_perm = weight_to_2d_tap_separated(mod, G=group_size)
-    # Large vocab tables (lm_head: 200K rows) stream in 16K-row chunks if H_in is given
-    if H_in is not None and rows > 32768:
+    if H_in is None:
+        qp, dc, sig, err = quantize_pack_prime_fast(w2, cols, fmt=fmt, group_size=group_size, device=device)
+        snr_db = 10.0 * math.log10(max(sig, 1e-30) / max(err, 1e-30)) if sig > 0.0 else float("nan")
+    elif rows > 32768:
+        # Large vocab tables (lm_head: 200K rows) stream in 16K-row chunks, factorizing H_in ONCE!
+        precomp_h = prepare_gptq_hessian(H_in, cols, w2.shape[1], group_size=group_size, device=device)
         q_cpu = torch.empty((rows, w2.shape[1]), dtype=torch.uint8 if fmt == "p2_0" else torch.int8, device="cpu")
         d_cpu = torch.empty((rows, w2.shape[1] // group_size), dtype=torch.float16, device="cpu")
         sig, err = 0.0, 0.0
         for r0 in range(0, rows, 16384):
             r1 = min(r0 + 16384, rows)
             qc, dc, w_deq = gptq_quantize_prime(
-                w2[r0:r1], cols, fmt=fmt, group_size=group_size, H_in=H_in, device=device, max_frob_ratio=max_frob_ratio
+                w2[r0:r1],
+                cols,
+                fmt=fmt,
+                group_size=group_size,
+                H_in=H_in,
+                device=device,
+                max_frob_ratio=max_frob_ratio,
+                precomputed_hessian=precomp_h,
             )
             w_ref = w2[r0:r1, :cols].to(device=device, dtype=torch.float32)
             sig += float(w_ref.pow(2).sum().item())
@@ -479,11 +540,13 @@ def quantize_linear_or_emb(
             q_cpu[r0:r1].copy_(qc)
             d_cpu[r0:r1].copy_(dc)
             del w_ref, w_deq
-        qc, dc = q_cpu, d_cpu
+        del precomp_h
+        qp = pack_p2_u8(q_cpu) if fmt == "p2_0" else pack_p4_u8(q_cpu)
+        dc = d_cpu
         snr_db = 10.0 * math.log10(max(sig, 1e-30) / max(err, 1e-30))
     else:
         qc, dc, w_deq = gptq_quantize_prime(
-            w2, cols, fmt=fmt, group_size=group_size, H_in=H_in, device=device, max_frob_ratio=max_frob_ratio if H_in is not None else None
+            w2, cols, fmt=fmt, group_size=group_size, H_in=H_in, device=device, max_frob_ratio=max_frob_ratio
         )
         if w_deq.numel() > 0:
             w_ref = w2[:, :cols].to(device=device, dtype=torch.float32)
@@ -493,8 +556,8 @@ def quantize_linear_or_emb(
             del w_ref, w_deq
         else:
             snr_db = float("nan")
+        qp = pack_p2_u8(qc) if fmt == "p2_0" else pack_p4_u8(qc)
 
-    qp = pack_p2_u8(qc) if fmt == "p2_0" else pack_p4_u8(qc)
     bt = mod.bias.detach().cpu().to(torch.bfloat16) if getattr(mod, "bias", None) is not None and mod.bias is not None else None
     op_kind = "embedding" if isinstance(mod, nn.Embedding) else "linear"
     live = PrimeLiveModule(
