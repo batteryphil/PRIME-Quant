@@ -86,6 +86,27 @@ All benchmarks below were measured on an **AMD Radeon RX 9060 XT (`16 GB` GDDR6,
 | **Warm Time / `1024×1024` Image** | `19.92 s` (`181.38 s` cold #1) | **`9.24 s`** (**`2.16×` faster**; **`2.4 s`** for all 4 MMDiT steps) |
 | **Visual & Metric Parity vs. `BF16`** | Reference | **6-prompt mean `18.94 dB` / `0.7097` SSIM** (Portrait **`23.88 dB` / `0.8430`**, Brass `'PRIME QUANT 2026'` **`0.8678` SSIM**, `768×1344` & `1344×768` verified) |
 
+### F. Single-Image 3D Mesh Generation — `TripoSG` (`1.5B` Rectified-Flow DiT + `DINOv2-Large`, `100%` Full `P4_0`)
+- **Public HuggingFace Showcase:** [`batteryphil/TripoSG-PRIME-Quant`](https://huggingface.co/batteryphil/TripoSG-PRIME-Quant) *(MIT upstream)*
+- **Recipe:** `368 / 368` linear layers (`144 / 144` in `DINOv2-Large` + `224 / 224` in `1.5B` `TripoSGDiTModel`) compressed to `V3_P4_0` via [`pipelines/quantize_triposg_full_p4.py`](pipelines/quantize_triposg_full_p4.py) with exact `H_64` DINOv2 (`67.1 dB`, `0.9849` cos), interleaved-QKV/KV `H_128` DiT rotations (`52.5 dB`), `55.17 dB` `time_proj` `PRIMAL`, and pure-PyTorch/ROCm `skimage` marching cubes (zero CUDA `diso` dependency).
+
+| Metric (`30` steps, `256³` Marching Cubes, RX 9060 XT) | `BF16` Baseline | **`PRIME-Quant` (`100% V3_P4_0`)** |
+| :--- | :---: | :---: |
+| **Disk Size (`DINOv2-Large` + `1.5B` DiT)** | `6.98 GB` FP32 / `3.49 GB` BF16 | **`0.98 GB`** (`174.7 MB` + `810.8 MB` — **`7.1×` vs FP32**) |
+| **GPU-Resident / Peak VRAM** | `3,897 MB` / `5,048 MB` | **`1,479 MB`** resident / **`2,661 MB`** peak |
+| **3D Geometry Parity vs. `BF16`** | Reference | Knight Helmet **`0.00869` Chamfer-L1 / `92.35%` F@0.02 / `99.28%` F@0.05**; Sci-Fi Mech **`100.00%` F@0.05** (`3/3` watertight `.glb`) |
+
+### G. Full-Song 48 kHz Stereo Music & Vocals — `ACE-Step v1.5 XL Turbo` (`4B` DiT + `Qwen3` Encoders, `100%` Full `P4_0`)
+- **Public HuggingFace Showcase:** [`batteryphil/ACE-Step-1.5-XL-Turbo-PRIME-Quant`](https://huggingface.co/batteryphil/ACE-Step-1.5-XL-Turbo-PRIME-Quant) *(MIT upstream)*
+- **Recipe:** `643 / 643` linear layers (`197` Qwen3 Text Encoder + `87` Condition Encoder + `359` 4B Diffusion Transformer) compressed to `V3_P4_0` via [`pipelines/quantize_acestep_xl_full_p4.py`](pipelines/quantize_acestep_xl_full_p4.py) with GQA `H_128` rotations (`52.6 / 46.0 / 48.4 dB`), `43.86 dB` `time_embed` `PRIMAL`, and Co-Adapted `condition_embedder` `PRIMAL`.
+
+| Metric (`30s` 48 kHz Stereo Song, 8 steps, RX 9060 XT) | `BF16` Baseline | **`PRIME-Quant` (`100% V3_P4_0`, Zero CPU Offload)** |
+| :--- | :---: | :---: |
+| **Disk Size (`Text` + `Cond` + `4B` DiT)** | `11.11 GB` | **`3.03 GB`** (`335 MB` + `344 MB` + `2.35 GB` — **`3.67×` smaller**) |
+| **GPU-Resident / Peak VRAM (incl. Oobleck VAE)** | `11.11 GB` / `8.32 GB` *(offloaded)* | **`3.31 GB`** resident / **`7.16 GB`** peak *(zero offload)* |
+| **Warm Time / 30s Stereo Song** | `24.77 s` | **`19.04 s`** (**`1.30×` faster**; all 8 DiT steps in **`1.56 s`**, **`2.2×` faster DiT**) |
+| **Audio Mel-Spectrogram Parity vs. `BF16`** | Reference | **Mean Mel SSIM `0.9331`** (Synthwave vocal **`0.9765` / `24.59 dB` / `-0.15 dB` RMS Δ**; Acoustic vocal **`0.9031`**; Orchestral **`0.9196`**) |
+
 ---
 
 ## 3. Core Mathematical Formulation & Regime Guide
