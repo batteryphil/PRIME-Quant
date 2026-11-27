@@ -29,6 +29,7 @@ import argparse
 import copy
 import gc
 import json
+import math
 import os
 import sys
 import time
@@ -469,14 +470,21 @@ def main() -> None:
     ap.add_argument("--model-path", required=True, help="Path to local Wan2.2-TI2V-5B-Diffusers directory")
     ap.add_argument("--out-dir", required=True, help="Output directory for compressed .safetensors checkpoints")
     ap.add_argument("--device", default="cuda", help="Target compute device (default: cuda)")
+    ap.add_argument("--skip-umt5", action="store_true", help="Reuse existing wan22_umt5_xxl_full_p4.safetensors")
+    ap.add_argument("--skip-dit", action="store_true", help="Skip Stage B DiT quantization")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
     umt5_out = os.path.join(args.out_dir, "wan22_umt5_xxl_full_p4.safetensors")
     dit_out = os.path.join(args.out_dir, "wan22_ti2v_5b_dit_full_p4.safetensors")
 
-    rep_u = build_umt5_full_p4(args.model_path, umt5_out, device=args.device)
-    rep_d = build_wan_dit_full_p4(args.model_path, umt5_out, dit_out, device=args.device)
+    if args.skip_umt5 and os.path.isfile(umt5_out):
+        print(f"[Stage A Skipped] Reusing existing {umt5_out} ({round(os.path.getsize(umt5_out)/1e6, 2)} MB)", flush=True)
+        rep_u = {"reused": True, "path": umt5_out, "file_mb": round(os.path.getsize(umt5_out) / 1e6, 2)}
+    else:
+        rep_u = build_umt5_full_p4(args.model_path, umt5_out, device=args.device)
+
+    rep_d = None if args.skip_dit else build_wan_dit_full_p4(args.model_path, umt5_out, dit_out, device=args.device)
 
     with open(os.path.join(args.out_dir, "prime_quant_wan22_report.json"), "w", encoding="utf-8") as f:
         json.dump({"umt5_full_p4": rep_u, "wan22_dit_full_p4": rep_d}, f, indent=2)
