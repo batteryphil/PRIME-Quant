@@ -44,13 +44,14 @@ All benchmarks below were measured on an **AMD Radeon RX 9060 XT (`16 GB` GDDR6,
 | + Stage-B Upper-8-Layer **Top-128 + Tail Token-KL `PRIMAL`** (`2,814` flips) | **`2.955 GB` (`2.752 GiB`)** | **`5.43x`** | **`18.6014`** | **`93.1 tok/s`** |
 
 ### B. 480-Evaluation 3D Video Diffusion — `Wan 2.2 TI2V-5B` + `UMT5-XXL` (`100%` Full `P4_0`, **Zero `BF16` Matrices**)
+- **Public HuggingFace Showcase:** [`batteryphil/Wan2.2-TI2V-5B-PRIME-Quant`](https://huggingface.co/batteryphil/Wan2.2-TI2V-5B-PRIME-Quant) *(Apache-2.0 upstream)*
 - **Recipe:** `476 / 476` heavy weight matrices (`169 / 169` in `5.68B` `UMT5-XXL` including `[256384, 4096]` `shared` vocab + `307 / 307` in `5.00B` `Wan 2.2` 3D DiT including `patch_embedding` `Conv3d`, `condition_embedder`, all `30` DiT blocks, and `proj_out`) compressed to `P4_G32` (`4.50 bpw`), **zero unquantized `BF16` weight matrices**.
 
-| Component / Stack | `BF16` VRAM | `v1` Partial Quant | **`v2` 100% Full `P4_0`** | Min Block Weight SNR | Held-Out Video `PSNR` / `SSIM` |
+| Component / Stack | `BF16` VRAM | `v1` Partial Quant | **`v2` 100% Full `P4_0`** | Min Block Weight SNR | Held-Out Video `PSNR` / `SSIM` & Speed (`RX 9060 XT`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`UMT5-XXL` (`5.68B`, `169/169` `P4_0`)** | `11,361.8 MB` | `4,705.5 MB` *(BF16 vocab)* | **`3,195.9 MB`** (`3.56x`) | — | `-0.04 dB` delta vs `BF16` UMT5 |
-| **`Wan 2.2` 3D DiT (`5.00B`, `307/307` `P4_0`)** | `10,023.0 MB` | `2,855.2 MB` | **`2,818.5 MB`** (`3.56x`) | **`22.15 dB`** (`22.58 dB` mean; `49.6 dB` `time_proj`) | **`27.97 dB` / `0.8764`** *(vs `24.49 dB` / `0.7648` v1)* |
-| **Combined Resident VRAM** | `21.38 GB` *(OOM on 16 GB)* | `7.56 GB` | **`6.01 GB`** (**`-15.37 GB`**) | **`+5.74 dB` higher floor** | Crisp 65-frame `480x704` motion & anatomy |
+| **`Wan 2.2` 3D DiT (`5.00B`, `307/307` `P4_0`)** | `10,023.0 MB` | `2,855.2 MB` | **`2,818.4 MB`** (`3.56x`) | **`22.15 dB`** (`22.58 dB` mean; **`53.72 dB`** `time_proj`) | **I2V (`832×480`, 33f): `29.37 dB` / `0.9849` SSIM** (`99.9 dB` Frame-0, **`88.49s`** vs `257.41s` BF16 = **`2.91×` faster**) |
+| **Combined Resident VRAM** | `21.38 GB` *(OOM on 16 GB)* | `7.56 GB` | **`6.01 GB`** (**`-15.37 GB`**) | **`+5.74 dB` higher floor** | **T2V (`832×480`, 33f):** **`88.07s`** vs `101.25s` BF16 (**`1.15×` faster**, `9.73 GB` peak, **0 CPU offload**) |
 
 ### C. From-Scratch `P4_G32` & `P2_G32` Pretraining — `10.13M` TinyStories Llama (`84.42%` Quantized Body)
 - **Setup:** 6-layer Llama-style Transformer (`d=384`, `6Q/2KV` GQA, SwiGLU `896`, RoPE, RMSNorm, `4096`-vocab BPE, `2,000` steps = `16.38M` unique TinyStories tokens) trained from random initialization with [`PrimeScratchLinear`](prime_quant/scratch_train.py) (zero FP32 master weights) and [`PrimeQATLinear`](prime_quant/scratch_train.py), then exported via `save_prime_safetensors()` and re-hydrated into `torch.device("meta")` via `load_prime_safetensors()`.
@@ -64,6 +65,7 @@ All benchmarks below were measured on an **AMD Radeon RX 9060 XT (`16 GB` GDDR6,
 | **`shadowless_p2`** (**0 FP32 master**) | **`2.1527`** | **`8.61`** | **`0.00004`** | **`21.54 MB`** (`4.76x`) | **`2.52`** | **`5.84 MB`** | `76.3k tok/s` | `+49.9% / -50.1%` |
 
 ### D. 3-Pass Looped Multimodal MoE — `Inkling-2-Mini` (`26.4B` / `5.4B` Active, `99.85%` Quantized, `100%` on 16 GB GPU)
+- **Public HuggingFace Showcase:** [`batteryphil/Inkling-2-Mini-PRIME-Quant`](https://huggingface.co/batteryphil/Inkling-2-Mini-PRIME-Quant) *(Apache-2.0 upstream)*
 - **Setup:** Thinking Machines' `Inkling-2-Mini` (`24` physical layers, `3x`-looped middle core `L6..17` = `48` logical passes, `128` top-8 experts/layer, `23`-layer ViT; `52.8 GB` BF16 / `20.16 GB` official NVFP4+MXFP8) compressed with [`pipelines/quantize_inkling2_p2.py`](pipelines/quantize_inkling2_p2.py) and executed 100% resident on an **RX 9060 XT (`16 GB`)** via pure-Triton L0-LUT `P2_G32`/`P4_G32` GEMV + parallel-K FP32 MoE + fused Inkling-2 decode kernels ([`pipelines/inkling2_kernels.py`](pipelines/inkling2_kernels.py)) + single-HIP-graph runner ([`pipelines/chat_inkling2_p2.py`](pipelines/chat_inkling2_p2.py)). Only `0.15%` (`124.6 MB`: rank-64 `message_gate`, MoE routers, short-conv/sink/norms) stays BF16/FP32.
 
 | Variant | Size / VRAM | Compression vs BF16 | Mean KLD (`1,849` toks) | Top-1 Agree (Overall / Python / C++) | Decode (`4K` / `16K` ctx) | Adversarial 15-Test DAG Arena |
@@ -72,6 +74,17 @@ All benchmarks below were measured on an **AMD Radeon RX 9060 XT (`16 GB` GDDR6,
 | **Official `NVFP4+MXFP8`** *(Blackwell / 32 GB+ rec.)* | `20.16 GB` | `2.62x` | — | — | *OOM on 16 GB* | — |
 | **`PRIME-Quant maxcomp`** *(all 24 MoE `P2_G32`)* | **`8.83 GB`** *(100% GPU)* | **`5.98x`** | `0.1138` *(PPL `2.2143`)* | `91.35%` / `95.39%` / `96.90%` | **`56.23 tok/s`** (`4K`) | Fits 12 GB GPUs |
 | **`PRIME-Quant loop_top8`** *(16 MoE `P2` + top-8 `P4`)* | **`10.87 GB`** *(100% GPU)* | **`4.86x`** | **`0.0542`** *(PPL `2.1542`)* | **`93.35%` / `97.50%` / `97.61%`** | **`54.22` / `48.6 tok/s`** | **`6/6` + `14/15`** *(13.8 min; `0/6` trunc @ 16K)* |
+
+### E. 12B Rectified-Flow Image Diffusion — `FLUX.1-schnell` + `T5-XXL` (`100%` Full `P4_0`, **Zero `BF16` Matrices**)
+- **Public HuggingFace Showcase:** [`batteryphil/FLUX.1-schnell-PRIME-Quant`](https://huggingface.co/batteryphil/FLUX.1-schnell-PRIME-Quant) *(Apache-2.0 upstream)*
+- **Recipe:** `671 / 671` heavy weight matrices (`169 / 169` in `4.76B` `T5-XXL` + `502 / 502` in `12B` `FluxTransformer2DModel` MMDiT) compressed to `P4_G32` (`4.50 bpw`) via [`pipelines/quantize_flux_schnell_full_p4.py`](pipelines/quantize_flux_schnell_full_p4.py) with verified exact `H_64`/`H_128` Dual-Stream (`51.8 / 53.0 dB`) and Single-Stream (`58.4 / 58.1 dB`) Walsh-Hadamard rotations, `46.12 dB` `time_text_embed` `PRIMAL`, and all-256-token Co-Adapted `context_embedder` `PRIMAL`.
+
+| Metric (`1024×1024`, 4 steps, RX 9060 XT) | `BF16` Baseline *(Sequential CPU Offload)* | **`PRIME-Quant` (`100% V3_P4_0`, Zero CPU Offload)** |
+| :--- | :---: | :---: |
+| **Disk Size (`T5-XXL` + `12B` MMDiT)** | `~33.7 GB` | **`9.37 GB`** (`2.68 GB` + `6.69 GB` — **`3.60×` smaller**) |
+| **GPU-Resident / Peak PyTorch VRAM** | Cannot fit 16 GB *(layer swap)* | **`9.49 GB`** resident / **`11.01 GB`** peak *(512px tiled BF16 VAE)* |
+| **Warm Time / `1024×1024` Image** | `19.92 s` (`181.38 s` cold #1) | **`9.24 s`** (**`2.16×` faster**; **`2.4 s`** for all 4 MMDiT steps) |
+| **Visual & Metric Parity vs. `BF16`** | Reference | **6-prompt mean `18.94 dB` / `0.7097` SSIM** (Portrait **`23.88 dB` / `0.8430`**, Brass `'PRIME QUANT 2026'` **`0.8678` SSIM**, `768×1344` & `1344×768` verified) |
 
 ---
 
@@ -134,6 +147,10 @@ PRIME-Quant/
 ├── pipelines/
 │   ├── quantize_llama3_p2_primal.py   # End-to-end Llama-3 8B -> 2.75 GiB STH3 v2 P2_G32 + PRIMAL
 │   ├── quantize_wan22_full_p4.py      # End-to-end 100% Full P4_0 Wan 2.2 TI2V-5B + UMT5-XXL builder
+│   ├── bench_wan22_prime_hf.py        # Wan 2.2 TI2V-5B BF16 vs PRIME-Quant T2V parity & visual suite
+│   ├── quantize_flux_schnell_full_p4.py # End-to-end 100% Full P4_0 FLUX.1-schnell 12B + T5-XXL builder
+│   ├── bench_flux_schnell_prime_hf.py # FLUX.1-schnell 6-prompt 1024x1024 BF16 vs PRIME-Quant parity suite
+│   ├── stress_test_hf_showcase.py     # Multi-aspect/typography FLUX + end-to-end FLUX->Wan2.2 I2V suite
 │   ├── quantize_sdxl_q2_p4_primal.py  # End-to-end 2-bit Q2_G32 / 4-bit P4_G32 SDXL UNet builder
 │   ├── quantize_inkling2_p2.py        # End-to-end Inkling-2-Mini 26.4B MoE -> 8.83 GB / 10.87 GB P2/P4
 │   ├── inkling2_kernels.py            # Fused Triton decode kernels (ShortConv, MsgGate, AttnRes, DecodeAttn)
@@ -221,4 +238,17 @@ TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python pipelines/chat_inkling2_p2.py \
     --checkpoint ./inkling2_mini_p2_looptop8.safetensors \
     --max-cache-len 16384 --max-new-tokens 8192 --max-thinking-tokens 900 \
     --interactive
+```
+
+### 6. Quantize & Benchmark `FLUX.1-schnell` (`12B` MMDiT + `4.76B` T5-XXL -> `9.37 GB`, Zero CPU Offload)
+```bash
+# Quantize all 671/671 linear layers (169 T5-XXL + 502 12B MMDiT) to V3_P4_0
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python pipelines/quantize_flux_schnell_full_p4.py \
+    --model-path /path/to/FLUX.1-schnell \
+    --out-dir ./checkpoints_flux_schnell_p4
+
+# Run 6-prompt 1024x1024 BF16 vs. 100% GPU-resident PRIME-Quant parity benchmark
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python pipelines/bench_flux_schnell_prime_hf.py \
+    --model-path /path/to/FLUX.1-schnell \
+    --ckpt-dir ./checkpoints_flux_schnell_p4
 ```
