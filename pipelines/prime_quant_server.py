@@ -1,0 +1,1501 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+"""
+PRIME-Quant Single-GPU Shared Local Daemon + OpenAI-Compatible API Server
+=========================================================================
+Runs a lightweight zero-VRAM FastAPI daemon on `http://127.0.0.1:8088` that shares
+ONE `PRIME-Quant Inkling-2-Mini` GPU worker across:
+  1. Antigravity's local offload MCP server (`pipelines/prime_quant_mcp.py`)
+  2. Antigravity's `PreToolUse` log-overflow compressor (`pipelines/prime_quant_cmdwrap.py`)
+  3. Any external local client via OpenAI-compatible `/v1/chat/completions` & `/v1/models`
+
+RX 9060 XT 16 GB VRAM Safety Architecture:
+  - Parent daemon imports NO PyTorch/ROCm (`~35 MB` CPU RAM, `0 MB` VRAM).
+  - GPU inference executes inside an isolated `--worker` child process spawned on demand
+    (`~5.5s` cold hydrate for `maxcomp` `8.83 GB` or `looptop8` `10.87 GB`).
+  - Idle watchdog (`--idle-unload-sec 300`) and `POST /gpu/unload` cleanly terminate the
+    worker process, returning 100% of GPU VRAM back to OS baseline (zero residual HIP context).
+  - Before spawning a worker, reads Linux AMDGPU sysfs `mem_info_vram_used` so it never
+    steals VRAM from an already-running training, quantization, or gaming workload.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from typing import Any, Dict, List, Optional
+
+DEFAULT_HOST = os.environ.get("PRIME_QUANT_HOST", "127.0.0.1")
+DEFAULT_PORT = int(os.environ.get("PRIME_QUANT_PORT", "8088"))
+DEFAULT_SRC_MODEL = os.environ.get("PRIME_QUANT_SRC_MODEL", "/data/prime_quant_models/Inkling-2-Mini")
+DEFAULT_CHECKPOINT = os.environ.get(
+    "PRIME_QUANT_CHECKPOINT",
+    "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
+)
+CHECKPOINT_ALIASES: Dict[str, str] = {
+    "prime-quant/inkling-2-mini": DEFAULT_CHECKPOINT,
+    "prime-quant/inkling-2-mini-rag": DEFAULT_CHECKPOINT,
+    "inkling-2-mini": DEFAULT_CHECKPOINT,
+    "inkling-2-mini-rag": DEFAULT_CHECKPOINT,
+    "inkling-2-mini-maxcomp": "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
+    "maxcomp": "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
+    "inkling-2-mini-looptop8": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
+    "inkling-2-mini-looptop8-rag": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
+    "looptop8": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
+}
+DEFAULT_IDLE_UNLOAD_SEC = int(os.environ.get("PRIME_QUANT_IDLE_UNLOAD_SEC", "300"))
+DEFAULT_EXTERNAL_VRAM_GUARD_MB = int(os.environ.get("PRIME_QUANT_EXTERNAL_VRAM_GUARD_MB", "2560"))
+WORKER_LOG_PATH = os.environ.get("PRIME_QUANT_WORKER_LOG", "/tmp/prime_quant_worker.log")
+CONV_RAG_REPO = os.environ.get(
+    "CONV_RAG_REPO",
+    "/home/phil/.gemini/antigravity/scratch/conversation-rag",
+)
+
+_RAG_LOCK = threading.Lock()
+_RAG_STORE: Any = None
+_GBRAIN_STORE: Any = None
+_RAG_LOAD_ERR: Optional[str] = None
+
+
+def _get_rag_store() -> Any:
+    """Lazy-loads zero-VRAM CPU ONNX ConversationRagStore (never imports PyTorch/ROCm)."""
+    global _RAG_STORE, _GBRAIN_STORE, _RAG_LOAD_ERR
+    if _RAG_STORE is not None:
+        return _RAG_STORE
+    with _RAG_LOCK:
+        if _RAG_STORE is not None:
+            return _RAG_STORE
+        try:
+            if os.path.isdir(CONV_RAG_REPO) and CONV_RAG_REPO not in sys.path:
+                sys.path.insert(0, CONV_RAG_REPO)
+            from conv_rag.config import RagConfig
+            from conv_rag.gbrain import GBrainStore
+            from conv_rag.store import ConversationRagStore
+
+            cfg = RagConfig()
+            _RAG_STORE = ConversationRagStore(cfg)
+            _GBRAIN_STORE = GBrainStore(cfg, rag_store=_RAG_STORE)
+            _RAG_LOAD_ERR = None
+            return _RAG_STORE
+        except Exception as exc:
+            _RAG_LOAD_ERR = f"{type(exc).__name__}: {exc}"
+            return None
+
+
+def _get_gbrain_store() -> Any:
+    """Lazy-loads zero-VRAM GBrainStore sharing _RAG_STORE's ONNX embedder and SQLite DB."""
+    if _GBRAIN_STORE is not None:
+        return _GBRAIN_STORE
+    _get_rag_store()
+    return _GBRAIN_STORE
+
+
+def _retrieve_rag_context(
+    query: str,
+    *,
+    top_k: int = 6,
+    mode: str = "hybrid",
+    source_types: Optional[List[str]] = None,
+    conversation_id: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    max_chars: int = 9000,
+    min_dense_score: float = 0.0,
+    auto_sync: bool = True,
+) -> Dict[str, Any]:
+    """Run fast CPU Above-the-Line (gbrain) + Below-the-Line (hybrid RAG) retrieval for Inkling-2-Mini."""
+    store = _get_rag_store()
+    gbrain = _get_gbrain_store()
+    if store is None:
+        return {
+            "used": False,
+            "reason": f"rag_unavailable: {_RAG_LOAD_ERR}",
+            "context_block": "",
+            "sources": [],
+            "gbrain_facts": [],
+            "retrieval_ms": 0.0,
+        }
+    q = (query or "").strip()
+    if not q:
+        return {
+            "used": False,
+            "reason": "empty_query",
+            "context_block": "",
+            "sources": [],
+            "gbrain_facts": [],
+            "retrieval_ms": 0.0,
+        }
+
+    t0 = time.perf_counter()
+    gb_facts = []
+    if gbrain is not None and not conversation_id:
+        try:
+            gb_facts = gbrain.recall_facts(q, limit=6)
+        except Exception:
+            gb_facts = []
+
+    hits = store.search(
+        query=q,
+        top_k=max(1, min(20, int(top_k))),
+        mode=mode,
+        source_types=source_types,
+        conversation_id=conversation_id,
+        date_from=date_from,
+        date_to=date_to,
+        max_per_conversation=3 if not conversation_id else 0,
+        include_subagents=True,
+        auto_sync=auto_sync,
+    )
+    ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if not hits and not gb_facts:
+        return {
+            "used": False,
+            "reason": "no_hits",
+            "context_block": "",
+            "sources": [],
+            "gbrain_facts": [],
+            "retrieval_ms": ms,
+        }
+
+    # Optional similarity gate for auto-RAG mode so unrelated regex/math prompts stay clean
+    if min_dense_score > 0.0:
+        best_rag = max((h.dense_score or 0.0) for h in hits) if hits else 0.0
+        best_fact = max((f.dense_score or 0.0) for f in gb_facts) if gb_facts else 0.0
+        best_cos = max(best_rag, best_fact)
+        if best_cos < min_dense_score:
+            return {
+                "used": False,
+                "reason": f"below_threshold (best_cos={best_cos:.3f} < {min_dense_score:.3f})",
+                "best_dense_score": round(best_cos, 4),
+                "context_block": "",
+                "sources": [],
+                "gbrain_facts": [],
+                "retrieval_ms": ms,
+            }
+        hits = [h for h in hits if (h.dense_score is None or h.dense_score >= max(0.28, min_dense_score - 0.08))]
+        gb_facts = [
+            f
+            for f in gb_facts
+            if (f.dense_score is None or f.dense_score >= max(0.32, min_dense_score - 0.06))
+        ]
+
+    # Format Above-the-Line gbrain living truths first (compact, current truth)
+    above_parts: List[str] = []
+    gb_meta: List[Dict[str, Any]] = []
+    used_chars = 0
+    above_cap = min(2800, int(max_chars * 0.35))
+    for i, f in enumerate(gb_facts[:6], start=1):
+        line = f"[F{i}] {f.display_name}.{f.key} ({f.category} | {f.updated_at[:10]} | {f.trust_tier}): {f.content}"
+        if used_chars + len(line) + 1 > above_cap:
+            break
+        above_parts.append(line)
+        used_chars += len(line) + 1
+        gb_meta.append(
+            {
+                "index": i,
+                "entity": f.entity,
+                "display_name": f.display_name,
+                "key": f.key,
+                "category": f.category,
+                "date": f.updated_at[:10] if f.updated_at else "",
+                "dense_score": round(f.dense_score, 4) if f.dense_score is not None else None,
+            }
+        )
+
+    # Format Below-the-Line raw conversation excerpts second
+    parts: List[str] = []
+    sources: List[Dict[str, Any]] = []
+    for i, h in enumerate(hits, start=1):
+        date_s = h.created_at[:10] if h.created_at else "unknown"
+        hdr = f"[M{i}] {h.title} (id={h.conversation_id[:8]} | {date_s} | {h.source_type} | {h.source_ref})\n"
+        body = h.body_text.strip()
+        block = f"{hdr}{body}\n"
+        if used_chars + len(block) > max_chars:
+            rem = max_chars - used_chars - len(hdr) - 16
+            if rem < 120:
+                break
+            block = f"{hdr}{body[:rem].rstrip()} ...\n"
+        parts.append(block)
+        used_chars += len(block)
+        sources.append(
+            {
+                "index": i,
+                "conversation_id": h.conversation_id,
+                "link": f"conversation://{h.conversation_id}",
+                "title": h.title,
+                "date": date_s,
+                "source_type": h.source_type,
+                "ref": h.source_ref,
+                "dense_score": round(h.dense_score, 4) if h.dense_score is not None else None,
+            }
+        )
+
+    blocks: List[str] = []
+    if above_parts:
+        blocks.append(
+            "ABOVE THE LINE — Living Dev Memory (CURRENT VERIFIED TRUTH, supersedes older conflicting excerpts; cite [F#]):\n"
+            + "\n".join(above_parts)
+        )
+    if parts:
+        blocks.append(
+            "BELOW THE LINE — Past Antigravity Conversation Excerpts (cite [M#] or conversation IDs; never fabricate details):\n\n"
+            + "\n".join(parts)
+        )
+    context_block = "\n\n".join(blocks)
+    return {
+        "used": bool(context_block),
+        "query": q[:200],
+        "gbrain_facts_count": len(gb_meta),
+        "hits_count": len(sources),
+        "context_chars": len(context_block),
+        "retrieval_ms": ms,
+        "gbrain_facts": gb_meta,
+        "sources": sources,
+        "context_block": context_block,
+    }
+
+
+def _inject_rag_into_messages(messages: List[Dict[str, str]], context_block: str) -> List[Dict[str, str]]:
+    """Prepend retrieved cross-conversation memory cleanly into system context."""
+    if not context_block:
+        return messages
+    out = [dict(m) for m in messages]
+    if out and out[0].get("role") == "system":
+        out[0]["content"] = (out[0]["content"].rstrip() + "\n\n" + context_block).strip()
+    else:
+        out.insert(0, {"role": "system", "content": context_block})
+    return out
+
+
+def read_amdgpu_vram_mb() -> Dict[str, Optional[float]]:
+    """Reads live RX 9060 XT VRAM usage directly from Linux AMDGPU sysfs (<0.1ms, 0 torch)."""
+    best_used: Optional[float] = None
+    best_total: Optional[float] = None
+    for total_path in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")):
+        used_path = total_path.replace("mem_info_vram_total", "mem_info_vram_used")
+        try:
+            total_b = int(open(total_path, "r", encoding="utf-8").read().strip())
+            used_b = int(open(used_path, "r", encoding="utf-8").read().strip())
+            if best_total is None or total_b > best_total:
+                best_total = total_b / (1024.0 * 1024.0)
+                best_used = used_b / (1024.0 * 1024.0)
+        except OSError:
+            continue
+    return {
+        "sysfs_vram_used_mb": round(best_used, 1) if best_used is not None else None,
+        "sysfs_vram_total_mb": round(best_total, 1) if best_total is not None else None,
+    }
+
+
+def resolve_checkpoint(model_or_path: Optional[str], default_ckpt: str) -> str:
+    if not model_or_path:
+        return default_ckpt
+    key = model_or_path.strip()
+    if key in CHECKPOINT_ALIASES:
+        cand = CHECKPOINT_ALIASES[key]
+        if os.path.exists(cand):
+            return cand
+    if os.path.exists(key):
+        return key
+    return default_ckpt
+
+
+# =============================================================================
+# ISOLATED GPU WORKER MODE (`--worker`)
+# =============================================================================
+
+def _run_worker(args: argparse.Namespace) -> None:
+    """Isolated GPU worker process. Communicates JSON lines exclusively over private pipe FDs."""
+    os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pipelines_dir = os.path.dirname(os.path.abspath(__file__))
+    for p in (repo_root, pipelines_dir):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    in_file = os.fdopen(args.fd_in, "r", encoding="utf-8", buffering=1)
+    out_file = os.fdopen(args.fd_out, "w", encoding="utf-8", buffering=1)
+
+    def _send(obj: Dict[str, Any]) -> None:
+        out_file.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        out_file.flush()
+
+    try:
+        import gc
+        import torch
+        from transformers import AutoConfig, AutoTokenizer, Inkling2LoopForConditionalGeneration
+        from prime_quant import load_prime_safetensors
+        from chat_inkling2_p2 import (
+            Inkling2GraphEngine,
+            install_inkling2_fast_ops,
+            parse_inkling_output,
+        )
+
+        t0 = time.time()
+        install_inkling2_fast_ops()
+        tokenizer = AutoTokenizer.from_pretrained(args.src_model)
+        cfg = AutoConfig.from_pretrained(args.src_model)
+        with torch.device("meta"):
+            model = Inkling2LoopForConditionalGeneration(cfg)
+        load_stats = load_prime_safetensors(
+            model, args.checkpoint, device="cuda", compute_dtype=torch.bfloat16
+        )
+        engine = Inkling2GraphEngine(
+            model,
+            tokenizer,
+            max_cache_len=args.max_cache_len,
+            vault_mode=args.vault_mode,
+            vault_budget=args.vault_budget,
+            vault_recall=True,
+            kv_quant=args.kv_quant,
+            reuse_prefix=False,
+            speculative=not args.no_speculative,
+            hip_kernels=not args.no_hip_kernels,
+        )
+        engine._warmup_compile(need_vault=False)
+        torch.cuda.synchronize()
+        load_sec = time.time() - t0
+        _send(
+            {
+                "event": "ready",
+                "ok": True,
+                "load_sec": round(load_sec, 2),
+                "checkpoint": args.checkpoint,
+                "resident_vram_mb": round(float(load_stats.get("resident_vram_mb", 0.0)), 1),
+                "vram_allocated_mb": round(torch.cuda.memory_allocated() / 1e6, 1),
+                "vram_reserved_mb": round(torch.cuda.memory_reserved() / 1e6, 1),
+            }
+        )
+    except Exception as exc:
+        _send({"event": "ready", "ok": False, "error": f"Worker startup failed: {type(exc).__name__}: {exc}"})
+        return
+
+    for line in in_file:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception as exc:
+            _send({"ok": False, "error": f"Invalid IPC JSON: {exc}"})
+            continue
+
+        op = req.get("op")
+        if op == "shutdown":
+            try:
+                _send({"ok": True, "event": "bye"})
+            except BrokenPipeError:
+                pass
+            break
+
+        if op == "generate":
+            try:
+                messages = req["messages"]
+                max_new_tokens = int(req.get("max_new_tokens", 1024))
+                reasoning_effort = str(req.get("reasoning_effort", "minimal"))
+                temperature = float(req.get("temperature", 0.0))
+                top_p = float(req.get("top_p", 1.0))
+                top_k = int(req.get("top_k", 0))
+                min_p = float(req.get("min_p", 0.0))
+                repeat_penalty = float(req.get("repeat_penalty", 1.0))
+                presence_penalty = float(req.get("presence_penalty", 0.0))
+                max_thinking_tokens = int(req.get("max_thinking_tokens", 0))
+                min_answer_tokens = int(req.get("min_answer_tokens", 0))
+                seed = req.get("seed", None)
+                if seed is not None:
+                    seed = int(seed)
+
+                raw_text, n_tok, tok_s, prefill_ms = engine.generate(
+                    messages,
+                    max_new_tokens=max_new_tokens,
+                    reasoning_effort=reasoning_effort,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    repeat_penalty=repeat_penalty,
+                    presence_penalty=presence_penalty,
+                    max_thinking_tokens=max_thinking_tokens,
+                    min_answer_tokens=min_answer_tokens,
+                    loop_guard=True,
+                    seed=seed,
+                )
+                thinking, answer = parse_inkling_output(raw_text)
+                if not answer and thinking:
+                    answer = thinking
+                stats = dict(engine.last_stats)
+                _send(
+                    {
+                        "ok": True,
+                        "answer": answer,
+                        "thinking": thinking,
+                        "raw": raw_text,
+                        "n_tokens": int(n_tok),
+                        "tok_s": round(float(tok_s), 2),
+                        "prefill_ms": round(float(prefill_ms), 1),
+                        "stats": stats,
+                        "vram_allocated_mb": round(torch.cuda.memory_allocated() / 1e6, 1),
+                        "vram_reserved_mb": round(torch.cuda.memory_reserved() / 1e6, 1),
+                    }
+                )
+            except Exception as exc:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                _send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            _send({"ok": False, "error": f"Unknown worker op: {op!r}"})
+
+
+# =============================================================================
+# PARENT SUPERVISOR + WORKER LIFECYCLE MANAGER (0 MB VRAM WHEN IDLE)
+# =============================================================================
+
+class GPUWorkerManager:
+    """Manages a single isolated GPU worker subprocess with lazy load & auto-idle unload."""
+
+    def __init__(
+        self,
+        src_model: str,
+        default_checkpoint: str,
+        idle_unload_sec: int = DEFAULT_IDLE_UNLOAD_SEC,
+        external_vram_guard_mb: int = DEFAULT_EXTERNAL_VRAM_GUARD_MB,
+        max_cache_len: int = 8192,
+        vault_mode: str = "auto",
+        vault_budget: int = 3584,
+        kv_quant: str = "int8",
+        no_speculative: bool = False,
+        no_hip_kernels: bool = False,
+    ):
+        self.src_model = src_model
+        self.default_checkpoint = default_checkpoint
+        self.idle_unload_sec = int(idle_unload_sec)
+        self.external_vram_guard_mb = int(external_vram_guard_mb)
+        self.max_cache_len = int(max_cache_len)
+        self.vault_mode = vault_mode
+        self.vault_budget = int(vault_budget)
+        self.kv_quant = kv_quant
+        self.no_speculative = bool(no_speculative)
+        self.no_hip_kernels = bool(no_hip_kernels)
+
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[Any]] = None
+        self._w_in = None
+        self._w_out = None
+        self._active_checkpoint: Optional[str] = None
+        self._last_used_mono: float = 0.0
+        self._load_sec: Optional[float] = None
+        self._vram_allocated_mb: float = 0.0
+        self._vram_reserved_mb: float = 0.0
+        self._busy: bool = False
+        self._stop_event = threading.Event()
+
+        # Session & persistent cumulative telemetry
+        self.started_at = time.time()
+        self.requests_served: int = 0
+        self.local_prompt_tokens_total: int = 0
+        self.local_output_tokens_total: int = 0
+        self.cloud_input_tokens_saved_est: int = 0
+        self.cloud_output_tokens_saved_est: int = 0
+        self.cloud_tokens_saved_est: int = 0
+        self._stats_path = os.path.expanduser(
+            os.environ.get(
+                "PRIME_QUANT_STATS_PATH",
+                "~/.gemini/antigravity/plugin_data/prime-quant-local/usage_stats.json",
+            )
+        )
+        self._all_time: Dict[str, int] = {
+            "requests_served": 0,
+            "local_prompt_tokens_total": 0,
+            "local_output_tokens_total": 0,
+            "cloud_input_tokens_saved_est": 0,
+            "cloud_output_tokens_saved_est": 0,
+            "cloud_tokens_saved_est": 0,
+        }
+        self._load_all_time_stats()
+
+        self._watchdog = threading.Thread(target=self._idle_watchdog_loop, daemon=True)
+        self._watchdog.start()
+
+    def _load_all_time_stats(self) -> None:
+        try:
+            if os.path.exists(self._stats_path):
+                with open(self._stats_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    for k in self._all_time:
+                        self._all_time[k] = int(data.get(k, 0) or 0)
+        except Exception:
+            pass
+
+    def _save_all_time_stats_locked(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self._stats_path), exist_ok=True)
+            tmp = self._stats_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._all_time, f, indent=2)
+            os.replace(tmp, self._stats_path)
+        except Exception:
+            pass
+
+    def _is_alive_locked(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _idle_watchdog_loop(self) -> None:
+        while not self._stop_event.wait(timeout=15.0):
+            if self.idle_unload_sec <= 0:
+                continue
+            with self._lock:
+                if (
+                    self._is_alive_locked()
+                    and not self._busy
+                    and self._last_used_mono > 0.0
+                    and (time.monotonic() - self._last_used_mono) >= self.idle_unload_sec
+                ):
+                    self._unload_locked()
+
+    def _unload_locked(self) -> Dict[str, Any]:
+        before_sysfs = read_amdgpu_vram_mb()["sysfs_vram_used_mb"]
+        was_loaded = self._is_alive_locked()
+        if self._w_in is not None:
+            try:
+                self._w_in.write(json.dumps({"op": "shutdown"}) + "\n")
+                self._w_in.flush()
+            except Exception:
+                pass
+            try:
+                self._w_in.close()
+            except Exception:
+                pass
+            self._w_in = None
+        if self._w_out is not None:
+            try:
+                self._w_out.close()
+            except Exception:
+                pass
+            self._w_out = None
+        if self._proc is not None:
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2.0)
+            self._proc = None
+        self._active_checkpoint = None
+        self._vram_allocated_mb = 0.0
+        self._vram_reserved_mb = 0.0
+        self._last_used_mono = 0.0
+        if was_loaded:
+            time.sleep(0.25)
+        after_sysfs = read_amdgpu_vram_mb()["sysfs_vram_used_mb"]
+        return {
+            "was_loaded": was_loaded,
+            "sysfs_vram_before_mb": before_sysfs,
+            "sysfs_vram_after_mb": after_sysfs,
+        }
+
+    def _ensure_loaded_locked(self, checkpoint: str, force: bool = False) -> None:
+        if self._is_alive_locked() and self._active_checkpoint == checkpoint:
+            return
+        if self._is_alive_locked():
+            self._unload_locked()
+
+        if not os.path.exists(checkpoint):
+            raise FileNotFoundError(f"PRIME-Quant checkpoint not found: {checkpoint}")
+        if not os.path.exists(self.src_model):
+            raise FileNotFoundError(f"Inkling-2 source model dir not found: {self.src_model}")
+
+        if not force and self.external_vram_guard_mb > 0:
+            sysfs = read_amdgpu_vram_mb()
+            vram_used = sysfs["sysfs_vram_used_mb"]
+            vram_total = sysfs["sysfs_vram_total_mb"]
+            vram_free = (vram_total - vram_used) if (vram_total is not None and vram_used is not None) else None
+            if vram_used is not None and vram_used > self.external_vram_guard_mb and (vram_free is None or vram_free < 10800.0):
+                raise RuntimeError(
+                    f"GPU_BUSY: RX 9060 XT currently has {vram_used:.0f} MB VRAM used by another process "
+                    f"(guard threshold {self.external_vram_guard_mb} MB, free {vram_free or 0:.0f} MB). Refusing to steal VRAM."
+                )
+
+        p2c_r, p2c_w = os.pipe()
+        c2p_r, c2p_w = os.pipe()
+        os.set_inheritable(p2c_r, True)
+        os.set_inheritable(c2p_w, True)
+
+        env = os.environ.copy()
+        env["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+
+        cmd = [
+            sys.executable,
+            os.path.abspath(__file__),
+            "--worker",
+            "--fd-in",
+            str(p2c_r),
+            "--fd-out",
+            str(c2p_w),
+            "--src-model",
+            self.src_model,
+            "--checkpoint",
+            checkpoint,
+            "--max-cache-len",
+            str(self.max_cache_len),
+            "--vault-mode",
+            self.vault_mode,
+            "--vault-budget",
+            str(self.vault_budget),
+            "--kv-quant",
+            self.kv_quant,
+        ]
+        if self.no_speculative:
+            cmd.append("--no-speculative")
+        if self.no_hip_kernels:
+            cmd.append("--no-hip-kernels")
+
+        log_fp = open(WORKER_LOG_PATH, "a", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=log_fp,
+                pass_fds=(p2c_r, c2p_w),
+                env=env,
+            )
+        finally:
+            log_fp.close()
+            os.close(p2c_r)
+            os.close(c2p_w)
+
+        w_in = os.fdopen(p2c_w, "w", encoding="utf-8", buffering=1)
+        w_out = os.fdopen(c2p_r, "r", encoding="utf-8", buffering=1)
+
+        ready_line = w_out.readline()
+        if not ready_line:
+            rc = proc.poll()
+            try:
+                w_in.close()
+                w_out.close()
+            except Exception:
+                pass
+            raise RuntimeError(f"GPU worker exited prematurely (rc={rc}). See {WORKER_LOG_PATH}")
+
+        ready_msg = json.loads(ready_line)
+        if not ready_msg.get("ok"):
+            try:
+                w_in.close()
+                w_out.close()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            raise RuntimeError(ready_msg.get("error", "GPU worker failed to initialize"))
+
+        self._proc = proc
+        self._w_in = w_in
+        self._w_out = w_out
+        self._active_checkpoint = checkpoint
+        self._load_sec = float(ready_msg.get("load_sec", 0.0))
+        self._vram_allocated_mb = float(ready_msg.get("vram_allocated_mb", 0.0))
+        self._vram_reserved_mb = float(ready_msg.get("vram_reserved_mb", 0.0))
+        self._last_used_mono = time.monotonic()
+
+    def status(self) -> Dict[str, Any]:
+        sysfs = read_amdgpu_vram_mb()
+        proc = self._proc
+        loaded = proc is not None and proc.poll() is None
+        last_used = self._last_used_mono
+        active_ckpt = self._active_checkpoint
+        idle_sec = round(time.monotonic() - last_used, 1) if loaded and last_used > 0 else None
+        ttl_sec = (
+            max(0.0, round(self.idle_unload_sec - (idle_sec or 0.0), 1))
+            if loaded and self.idle_unload_sec > 0
+            else None
+        )
+        return {
+            "status": "ok",
+            "pid": os.getpid(),
+            "worker_pid": proc.pid if loaded and proc is not None else None,
+            "loaded": loaded,
+            "busy": self._busy,
+            "checkpoint": os.path.basename(active_ckpt) if active_ckpt else None,
+            "default_checkpoint": os.path.basename(self.default_checkpoint),
+            "load_sec": self._load_sec if loaded else None,
+            "vram_allocated_mb": self._vram_allocated_mb if loaded else 0.0,
+            "vram_reserved_mb": self._vram_reserved_mb if loaded else 0.0,
+            "sysfs_vram_used_mb": sysfs["sysfs_vram_used_mb"],
+            "sysfs_vram_total_mb": sysfs["sysfs_vram_total_mb"],
+            "idle_sec": idle_sec,
+            "idle_unload_sec": self.idle_unload_sec,
+            "unload_in_sec": ttl_sec,
+            "requests_served": self.requests_served,
+            "local_prompt_tokens_total": self.local_prompt_tokens_total,
+            "local_output_tokens_total": self.local_output_tokens_total,
+            "cloud_input_tokens_saved_est": self.cloud_input_tokens_saved_est,
+            "cloud_output_tokens_saved_est": self.cloud_output_tokens_saved_est,
+            "cloud_tokens_saved_est": self.cloud_tokens_saved_est,
+            "all_time": dict(self._all_time),
+            "uptime_sec": round(time.time() - self.started_at, 1),
+        }
+
+    def unload(self) -> Dict[str, Any]:
+        with self._lock:
+            return self._unload_locked()
+
+    def warmup(self, model: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
+        ckpt = resolve_checkpoint(model, self.default_checkpoint)
+        with self._lock:
+            self._ensure_loaded_locked(ckpt, force=force)
+            return {
+                "loaded": True,
+                "checkpoint": os.path.basename(ckpt),
+                "load_sec": self._load_sec,
+                "vram_allocated_mb": self._vram_allocated_mb,
+                "vram_reserved_mb": self._vram_reserved_mb,
+            }
+
+    def generate(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        model: Optional[str] = None,
+        max_new_tokens: int = 1024,
+        reasoning_effort: str = "minimal",
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        repeat_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        max_thinking_tokens: int = 0,
+        min_answer_tokens: int = 0,
+        seed: Optional[int] = None,
+        force: bool = False,
+        track_cloud_savings: bool = False,
+        savings_mode: str = "compress",
+    ) -> Dict[str, Any]:
+        ckpt = resolve_checkpoint(model, self.default_checkpoint)
+        with self._lock:
+            self._busy = True
+            try:
+                self._ensure_loaded_locked(ckpt, force=force)
+                payload = {
+                    "op": "generate",
+                    "messages": messages,
+                    "max_new_tokens": int(max_new_tokens),
+                    "reasoning_effort": str(reasoning_effort),
+                    "temperature": float(temperature),
+                    "top_p": float(top_p),
+                    "top_k": int(top_k),
+                    "min_p": float(min_p),
+                    "repeat_penalty": float(repeat_penalty),
+                    "presence_penalty": float(presence_penalty),
+                    "max_thinking_tokens": int(max_thinking_tokens),
+                    "min_answer_tokens": int(min_answer_tokens),
+                    "seed": seed,
+                }
+                assert self._w_in is not None and self._w_out is not None
+                self._w_in.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                self._w_in.flush()
+                resp_line = self._w_out.readline()
+                if not resp_line:
+                    self._unload_locked()
+                    raise RuntimeError(f"GPU worker crashed during inference. See {WORKER_LOG_PATH}")
+                res = json.loads(resp_line)
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error", "Unknown GPU worker error"))
+
+                self._vram_allocated_mb = float(res.get("vram_allocated_mb", self._vram_allocated_mb))
+                self._vram_reserved_mb = float(res.get("vram_reserved_mb", self._vram_reserved_mb))
+                self._last_used_mono = time.monotonic()
+                self.requests_served += 1
+
+                stats = res.get("stats") or {}
+                p_toks = int(stats.get("prompt_tokens", 0))
+                o_toks = int(res.get("n_tokens", 0))
+                ans_chars = len(res.get("answer", ""))
+                ans_toks_est = max(1, ans_chars // 4)
+                self.local_prompt_tokens_total += p_toks
+                self.local_output_tokens_total += o_toks
+
+                in_saved = 0
+                out_saved = 0
+                if track_cloud_savings:
+                    mode = str(savings_mode or "compress").lower()
+                    if mode == "chat_offload":
+                        # Standalone local OpenAI-API request: avoided cloud prompt + completion completely
+                        in_saved = p_toks
+                        out_saved = o_toks
+                    elif mode == "draft":
+                        # Local draft/ask/extract: saved reading raw context + saved cloud output generation
+                        in_saved = max(0, p_toks - ans_toks_est)
+                        out_saved = ans_toks_est
+                    else:
+                        # Compression (distill/triage/codebase_qa): saved cloud input tokens net of brief returned
+                        in_saved = max(0, p_toks - ans_toks_est)
+                        out_saved = 0
+
+                saved_est = in_saved + out_saved
+                self.cloud_input_tokens_saved_est += in_saved
+                self.cloud_output_tokens_saved_est += out_saved
+                self.cloud_tokens_saved_est += saved_est
+
+                self._all_time["requests_served"] += 1
+                self._all_time["local_prompt_tokens_total"] += p_toks
+                self._all_time["local_output_tokens_total"] += o_toks
+                self._all_time["cloud_input_tokens_saved_est"] += in_saved
+                self._all_time["cloud_output_tokens_saved_est"] += out_saved
+                self._all_time["cloud_tokens_saved_est"] += saved_est
+                self._save_all_time_stats_locked()
+
+                res["cloud_input_tokens_saved_est"] = in_saved
+                res["cloud_output_tokens_saved_est"] = out_saved
+                res["cloud_tokens_saved_est"] = saved_est
+                res["checkpoint"] = os.path.basename(ckpt)
+                return res
+            finally:
+                self._busy = False
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        self.unload()
+
+
+# =============================================================================
+# FASTAPI HTTP + OPENAI-COMPATIBLE SERVER
+# =============================================================================
+
+try:
+    from pydantic import BaseModel, Field
+
+    class ChatMessage(BaseModel):
+        role: str
+        content: Any
+
+    class ChatCompletionRequest(BaseModel):
+        model: str = "prime-quant/inkling-2-mini"
+        messages: List[ChatMessage]
+        max_tokens: Optional[int] = None
+        max_completion_tokens: Optional[int] = None
+        temperature: float = 0.0
+        top_p: float = 1.0
+        top_k: int = 0
+        min_p: float = 0.0
+        seed: Optional[int] = None
+        stream: bool = False
+        # PRIME-Quant / Inkling-2 extensions
+        reasoning_effort: str = "low"
+        max_thinking_tokens: int = 768
+        min_answer_tokens: int = 0
+        include_reasoning: bool = False
+        force_gpu: bool = False
+        # Cross-Conversation RAG extensions (0 MB VRAM CPU ONNX + FTS5)
+        use_rag: Any = False  # False | True | "auto"
+        rag_top_k: int = 6
+        rag_query: Optional[str] = None
+        rag_mode: str = "hybrid"
+        rag_source_types: Optional[List[str]] = None
+        rag_conversation_id: Optional[str] = None
+        rag_date_from: Optional[str] = None
+        rag_date_to: Optional[str] = None
+        rag_max_chars: int = 9000
+        rag_min_score: Optional[float] = None
+        rag_auto_sync: bool = True
+
+    class DistillRequest(BaseModel):
+        system: str = ""
+        prompt: str
+        model: Optional[str] = None
+        max_output_tokens: int = Field(default=768, ge=32, le=8192)
+        reasoning_effort: str = "minimal"
+        temperature: float = 0.0
+        repeat_penalty: float = 1.05
+        max_thinking_tokens: int = 512
+        min_answer_tokens: int = 256
+        force_gpu: bool = False
+        savings_mode: str = "compress"  # "compress" | "draft" | "chat_offload"
+        # Cross-Conversation RAG extensions
+        use_rag: Any = False  # False | True | "auto"
+        rag_top_k: int = 6
+        rag_query: Optional[str] = None
+        rag_mode: str = "hybrid"
+        rag_max_chars: int = 8000
+        rag_min_score: Optional[float] = None
+        rag_auto_sync: bool = True
+
+    class RagSearchRequest(BaseModel):
+        query: str
+        top_k: int = Field(default=8, ge=1, le=30)
+        mode: str = "hybrid"
+        source_types: Optional[List[str]] = None
+        conversation_id: Optional[str] = None
+        date_from: Optional[str] = None
+        date_to: Optional[str] = None
+        max_per_conversation: int = 3
+        include_subagents: bool = True
+        auto_sync: bool = True
+
+    class RagSyncRequest(BaseModel):
+        force: bool = False
+        conversation_id: Optional[str] = None
+
+    class GBrainRememberRequest(BaseModel):
+        entity: str
+        key: str
+        content: str
+        category: str = "fact"
+        provenance: str = "http_api"
+        trust_tier: str = "verified"
+        entity_type: str = "project"
+        display_name: Optional[str] = None
+        summary: Optional[str] = None
+
+    class GBrainForgetRequest(BaseModel):
+        entity: Optional[str] = None
+        key: Optional[str] = None
+        fact_id: Optional[int] = None
+        reason: str = "deprecated"
+
+    class GBrainLinkRequest(BaseModel):
+        source_entity: str
+        target_entity: str
+        relationship: str
+        note: str = ""
+
+    class GBrainPackRequest(BaseModel):
+        query: str
+        token_budget: int = Field(default=600, ge=150, le=2500)
+        entity: Optional[str] = None
+        include_rag: bool = True
+        rag_top_k: int = Field(default=4, ge=1, le=10)
+        auto_sync: bool = True
+
+    class WarmupRequest(BaseModel):
+        model: Optional[str] = None
+        force_gpu: bool = False
+except ImportError:  # pragma: no cover - worker/utility-only fallback
+    pass
+
+
+def _trim_tail_repetition(text: str) -> str:
+    """Trim degenerate repeating phrase tails (e.g. '; foo; bar; foo; bar; ...') if present."""
+    if not text or len(text) < 120:
+        return text
+    s = text.rstrip()
+    # Check repeating unit lengths from 12 to 180 chars occurring >= 3 consecutive times at the tail
+    tail_window = s[-720:]
+    n = len(tail_window)
+    for unit_len in range(12, min(180, n // 3) + 1):
+        unit = tail_window[n - unit_len :]
+        if not unit.strip():
+            continue
+        reps = 1
+        pos = n - unit_len
+        while pos >= unit_len and tail_window[pos - unit_len : pos] == unit:
+            reps += 1
+            pos -= unit_len
+        if reps >= 3:
+            cut_abs = len(s) - (reps - 1) * unit_len
+            return s[:cut_abs].rstrip(" ;,\t") + " [trimmed repetition]"
+    return text
+
+
+def _resolve_rag_mode(use_rag: Any, model: Optional[str], rag_min_score: Optional[float]) -> tuple[bool, float]:
+    """Return (should_query_rag, min_dense_score_threshold)."""
+    model_is_rag = bool(model and str(model).strip().lower().endswith("-rag"))
+    if isinstance(use_rag, str):
+        val = use_rag.strip().lower()
+        if val in ("auto", "smart"):
+            return True, (0.42 if rag_min_score is None else float(rag_min_score))
+        if val in ("true", "1", "yes", "on", "always"):
+            return True, (0.0 if rag_min_score is None else float(rag_min_score))
+        if val in ("false", "0", "no", "off", ""):
+            if not model_is_rag:
+                return False, 0.0
+    elif use_rag is True:
+        return True, (0.0 if rag_min_score is None else float(rag_min_score))
+    if model_is_rag:
+        return True, (0.30 if rag_min_score is None else float(rag_min_score))
+    return False, 0.0
+
+
+def create_app(manager: GPUWorkerManager):
+    import asyncio
+    from fastapi import Body, FastAPI, HTTPException
+    from fastapi.responses import StreamingResponse
+
+    app = FastAPI(title="PRIME-Quant Inkling-2-Mini Local Server", version="1.2.0")
+
+    def _normalize_messages(msgs: List[ChatMessage]) -> List[Dict[str, str]]:
+        out: List[Dict[str, str]] = []
+        for m in msgs:
+            content = m.content
+            if isinstance(content, list):
+                parts = []
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        parts.append(str(item.get("text", "")))
+                    elif isinstance(item, str):
+                        parts.append(item)
+                content = "\n".join(parts)
+            else:
+                content = "" if content is None else str(content)
+            role = m.role if m.role in ("system", "user", "assistant") else "user"
+            out.append({"role": role, "content": content})
+        return out
+
+    @app.get("/health")
+    def health() -> Dict[str, Any]:
+        st = manager.status()
+        rag_db = os.path.join(
+            os.environ.get(
+                "CONV_RAG_DATA_DIR",
+                os.path.expanduser("~/.gemini/antigravity/plugin_data/conversation-rag"),
+            ),
+            "rag.sqlite",
+        )
+        st["rag_wired"] = os.path.isdir(CONV_RAG_REPO) and os.path.isfile(rag_db)
+        st["rag_loaded"] = _RAG_STORE is not None
+        st["gbrain_loaded"] = _GBRAIN_STORE is not None
+        return st
+
+    @app.get("/rag/stats")
+    async def rag_stats() -> Dict[str, Any]:
+        store = await asyncio.to_thread(_get_rag_store)
+        if store is None:
+            raise HTTPException(status_code=503, detail=f"RAG unavailable: {_RAG_LOAD_ERR}")
+        st = await asyncio.to_thread(store.stats)
+        gb = _get_gbrain_store()
+        if gb is not None:
+            st["gbrain"] = await asyncio.to_thread(gb.stats)
+        return st
+
+    @app.post("/rag/search")
+    async def rag_search(req: RagSearchRequest) -> Dict[str, Any]:
+        store = await asyncio.to_thread(_get_rag_store)
+        if store is None:
+            raise HTTPException(status_code=503, detail=f"RAG unavailable: {_RAG_LOAD_ERR}")
+        t0 = time.perf_counter()
+        hits = await asyncio.to_thread(
+            store.search,
+            req.query,
+            top_k=req.top_k,
+            mode=req.mode,
+            source_types=req.source_types,
+            conversation_id=req.conversation_id,
+            date_from=req.date_from,
+            date_to=req.date_to,
+            max_per_conversation=req.max_per_conversation,
+            include_subagents=req.include_subagents,
+            auto_sync=req.auto_sync,
+        )
+        ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "query": req.query,
+            "elapsed_ms": ms,
+            "hits": [h.to_dict() for h in hits],
+        }
+
+    @app.post("/rag/sync")
+    async def rag_sync(req: RagSyncRequest = Body(default_factory=RagSyncRequest)) -> Dict[str, Any]:
+        store = await asyncio.to_thread(_get_rag_store)
+        if store is None:
+            raise HTTPException(status_code=503, detail=f"RAG unavailable: {_RAG_LOAD_ERR}")
+        return await asyncio.to_thread(
+            store.sync,
+            force=req.force,
+            conversation_id=req.conversation_id,
+        )
+
+    @app.get("/gbrain/entities")
+    async def gbrain_entities(entity_type: Optional[str] = None) -> Dict[str, Any]:
+        gb = await asyncio.to_thread(_get_gbrain_store)
+        if gb is None:
+            raise HTTPException(status_code=503, detail=f"gbrain unavailable: {_RAG_LOAD_ERR}")
+        ents = await asyncio.to_thread(gb.list_entities, entity_type=entity_type)
+        return {"ok": True, "count": len(ents), "entities": ents}
+
+    @app.get("/gbrain/entity/{name}")
+    async def gbrain_entity(name: str, include_history: bool = True) -> Dict[str, Any]:
+        gb = await asyncio.to_thread(_get_gbrain_store)
+        if gb is None:
+            raise HTTPException(status_code=503, detail=f"gbrain unavailable: {_RAG_LOAD_ERR}")
+        return await asyncio.to_thread(gb.get_entity, name, include_history=include_history)
+
+    @app.post("/gbrain/remember")
+    async def gbrain_remember(req: GBrainRememberRequest) -> Dict[str, Any]:
+        gb = await asyncio.to_thread(_get_gbrain_store)
+        if gb is None:
+            raise HTTPException(status_code=503, detail=f"gbrain unavailable: {_RAG_LOAD_ERR}")
+        return await asyncio.to_thread(
+            gb.remember,
+            req.entity,
+            req.key,
+            req.content,
+            category=req.category,
+            provenance=req.provenance,
+            trust_tier=req.trust_tier,
+            entity_type=req.entity_type,
+            display_name=req.display_name,
+            summary=req.summary,
+        )
+
+    @app.post("/gbrain/forget")
+    async def gbrain_forget(req: GBrainForgetRequest) -> Dict[str, Any]:
+        gb = await asyncio.to_thread(_get_gbrain_store)
+        if gb is None:
+            raise HTTPException(status_code=503, detail=f"gbrain unavailable: {_RAG_LOAD_ERR}")
+        return await asyncio.to_thread(
+            gb.forget,
+            entity=req.entity,
+            key=req.key,
+            fact_id=req.fact_id,
+            reason=req.reason,
+        )
+
+    @app.post("/gbrain/link")
+    async def gbrain_link(req: GBrainLinkRequest) -> Dict[str, Any]:
+        gb = await asyncio.to_thread(_get_gbrain_store)
+        if gb is None:
+            raise HTTPException(status_code=503, detail=f"gbrain unavailable: {_RAG_LOAD_ERR}")
+        return await asyncio.to_thread(
+            gb.link,
+            req.source_entity,
+            req.target_entity,
+            req.relationship,
+            note=req.note,
+        )
+
+    @app.post("/gbrain/context_pack")
+    async def gbrain_context_pack(req: GBrainPackRequest) -> Dict[str, Any]:
+        gb = await asyncio.to_thread(_get_gbrain_store)
+        if gb is None:
+            raise HTTPException(status_code=503, detail=f"gbrain unavailable: {_RAG_LOAD_ERR}")
+        t0 = time.perf_counter()
+        pack = await asyncio.to_thread(
+            gb.context_pack,
+            req.query,
+            token_budget=req.token_budget,
+            entity=req.entity,
+            include_rag=req.include_rag,
+            rag_top_k=req.rag_top_k,
+            auto_sync=req.auto_sync,
+        )
+        pack["ok"] = True
+        pack["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return pack
+
+    @app.post("/gpu/unload")
+    def gpu_unload() -> Dict[str, Any]:
+        res = manager.unload()
+        return {"ok": True, **res}
+
+    @app.post("/gpu/warmup")
+    async def gpu_warmup(req: WarmupRequest = Body(default_factory=WarmupRequest)) -> Dict[str, Any]:
+        try:
+            return await asyncio.to_thread(manager.warmup, req.model, req.force_gpu)
+        except RuntimeError as exc:
+            code = 503 if "GPU_BUSY" in str(exc) else 500
+            raise HTTPException(status_code=code, detail=str(exc))
+
+    @app.get("/v1/models")
+    def list_models() -> Dict[str, Any]:
+        created = int(manager.started_at)
+        models = []
+        for mid in (
+            "prime-quant/inkling-2-mini",
+            "prime-quant/inkling-2-mini-rag",
+            "inkling-2-mini-maxcomp",
+            "inkling-2-mini-looptop8",
+            "inkling-2-mini-looptop8-rag",
+        ):
+            models.append(
+                {
+                    "id": mid,
+                    "object": "model",
+                    "created": created,
+                    "owned_by": "prime-quant-local",
+                }
+            )
+        return {"object": "list", "data": models}
+
+    def _resolve_budgets(
+        max_answer_toks: int,
+        reasoning_effort: str,
+        req_think_cap: int,
+        req_min_answer: int,
+    ) -> tuple[str, int, int, int]:
+        eff = reasoning_effort.lower().strip()
+        if eff == "none":
+            # Inkling2GraphEngine treats max_thinking_tokens=0 as UNLIMITED; use 1 to close any stray thinking immediately.
+            think_cap = 1
+        elif eff == "minimal":
+            think_cap = min(max(64, int(req_think_cap)), 192) if req_think_cap > 0 else 160
+        else:
+            think_cap = max(0, int(req_think_cap))
+        # Add 24-token protocol margin for <|end_message|><|message_model|><|content_text|> transitions
+        overhead = (think_cap + 24) if think_cap > 0 else 256
+        total_budget = max(64, int(max_answer_toks) + overhead)
+        min_ans = max(int(req_min_answer), int(max_answer_toks))
+        return eff, think_cap, total_budget, min_ans
+
+    @app.post("/distill")
+    async def distill(req: DistillRequest) -> Dict[str, Any]:
+        messages: List[Dict[str, str]] = []
+        if req.system.strip():
+            messages.append({"role": "system", "content": req.system.strip()})
+        messages.append({"role": "user", "content": req.prompt})
+
+        rag_meta: Optional[Dict[str, Any]] = None
+        do_rag, min_score = _resolve_rag_mode(req.use_rag, req.model, req.rag_min_score)
+        if do_rag:
+            q_text = req.rag_query or req.prompt[:600]
+            rag_res = await asyncio.to_thread(
+                _retrieve_rag_context,
+                q_text,
+                top_k=req.rag_top_k,
+                mode=req.rag_mode,
+                max_chars=req.rag_max_chars,
+                min_dense_score=min_score,
+                auto_sync=req.rag_auto_sync,
+            )
+            if rag_res.get("used"):
+                messages = _inject_rag_into_messages(messages, rag_res["context_block"])
+            rag_meta = {k: v for k, v in rag_res.items() if k != "context_block"}
+
+        eff, think_cap, total_budget, min_ans = _resolve_budgets(
+            int(req.max_output_tokens),
+            req.reasoning_effort,
+            int(req.max_thinking_tokens),
+            int(req.min_answer_tokens),
+        )
+
+        try:
+            res = await asyncio.to_thread(
+                manager.generate,
+                messages,
+                model=req.model,
+                max_new_tokens=total_budget,
+                reasoning_effort=eff,
+                temperature=req.temperature,
+                repeat_penalty=float(req.repeat_penalty),
+                max_thinking_tokens=think_cap,
+                min_answer_tokens=min_ans,
+                force=req.force_gpu,
+                track_cloud_savings=True,
+                savings_mode=req.savings_mode,
+            )
+        except RuntimeError as exc:
+            code = 503 if "GPU_BUSY" in str(exc) else 500
+            raise HTTPException(status_code=code, detail=str(exc))
+
+        stats = res.get("stats") or {}
+        spec = stats.get("speculative") or {}
+        cleaned_answer = _trim_tail_repetition(res["answer"])
+        out_payload: Dict[str, Any] = {
+            "ok": True,
+            "answer": cleaned_answer,
+            "thinking": res.get("thinking", ""),
+            "prompt_tokens": int(stats.get("prompt_tokens", 0)),
+            "output_tokens": int(res["n_tokens"]),
+            "tok_s": res["tok_s"],
+            "prefill_ms": res["prefill_ms"],
+            "finish_reason": stats.get("finish_reason", "stop"),
+            "spec_avg_tokens_per_verify": spec.get("avg_tokens_per_verify", 0.0),
+            "cloud_input_tokens_saved_est": res.get("cloud_input_tokens_saved_est", 0),
+            "cloud_output_tokens_saved_est": res.get("cloud_output_tokens_saved_est", 0),
+            "cloud_tokens_saved_est": res.get("cloud_tokens_saved_est", 0),
+            "checkpoint": res.get("checkpoint"),
+        }
+        if rag_meta is not None:
+            out_payload["rag"] = rag_meta
+        return out_payload
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(req: ChatCompletionRequest):
+        msgs = _normalize_messages(req.messages)
+        if not msgs:
+            raise HTTPException(status_code=400, detail="messages must be non-empty")
+
+        rag_meta: Optional[Dict[str, Any]] = None
+        do_rag, min_score = _resolve_rag_mode(req.use_rag, req.model, req.rag_min_score)
+        if do_rag:
+            last_user = next((m["content"] for m in reversed(msgs) if m["role"] == "user" and m["content"].strip()), "")
+            q_text = req.rag_query or last_user[:800]
+            rag_res = await asyncio.to_thread(
+                _retrieve_rag_context,
+                q_text,
+                top_k=req.rag_top_k,
+                mode=req.rag_mode,
+                source_types=req.rag_source_types,
+                conversation_id=req.rag_conversation_id,
+                date_from=req.rag_date_from,
+                date_to=req.rag_date_to,
+                max_chars=req.rag_max_chars,
+                min_dense_score=min_score,
+                auto_sync=req.rag_auto_sync,
+            )
+            if rag_res.get("used"):
+                msgs = _inject_rag_into_messages(msgs, rag_res["context_block"])
+            rag_meta = {k: v for k, v in rag_res.items() if k != "context_block"}
+
+        max_toks = req.max_completion_tokens or req.max_tokens or 2048
+        eff, think_cap, total_budget, min_ans = _resolve_budgets(
+            int(max_toks),
+            req.reasoning_effort,
+            int(req.max_thinking_tokens),
+            int(req.min_answer_tokens),
+        )
+
+        try:
+            res = await asyncio.to_thread(
+                manager.generate,
+                msgs,
+                model=req.model,
+                max_new_tokens=total_budget,
+                reasoning_effort=eff,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                top_k=req.top_k,
+                min_p=req.min_p,
+                max_thinking_tokens=think_cap,
+                min_answer_tokens=min_ans,
+                seed=req.seed,
+                force=req.force_gpu,
+                track_cloud_savings=True,
+                savings_mode="chat_offload",
+            )
+        except RuntimeError as exc:
+            code = 503 if "GPU_BUSY" in str(exc) else 500
+            raise HTTPException(status_code=code, detail=str(exc))
+
+        comp_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        stats = res.get("stats") or {}
+        p_toks = int(stats.get("prompt_tokens", 0))
+        c_toks = int(res["n_tokens"])
+        finish_reason = "stop" if stats.get("finish_reason") == "stop" else "length"
+        content = res["answer"]
+
+        if req.stream:
+            async def _sse_gen():
+                chunk0 = {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req.model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(chunk0, ensure_ascii=False)}\n\n"
+                chunk1 = {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req.model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                }
+                yield f"data: {json.dumps(chunk1, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(_sse_gen(), media_type="text/event-stream")
+
+        msg_obj: Dict[str, Any] = {"role": "assistant", "content": content}
+        if req.include_reasoning and res.get("thinking"):
+            msg_obj["reasoning_content"] = res["thinking"]
+
+        pq_meta: Dict[str, Any] = {
+            "checkpoint": res.get("checkpoint"),
+            "tok_s": res["tok_s"],
+            "prefill_ms": res["prefill_ms"],
+            "speculative": stats.get("speculative"),
+        }
+        if rag_meta is not None:
+            pq_meta["rag"] = rag_meta
+
+        return {
+            "id": comp_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": req.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": msg_obj,
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": p_toks,
+                "completion_tokens": c_toks,
+                "total_tokens": p_toks + c_toks,
+            },
+            "prime_quant": pq_meta,
+        }
+
+    return app
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="PRIME-Quant Inkling-2-Mini Local Daemon + OpenAI Server")
+    ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--fd-in", type=int, default=-1, help=argparse.SUPPRESS)
+    ap.add_argument("--fd-out", type=int, default=-1, help=argparse.SUPPRESS)
+    ap.add_argument("--host", type=str, default=DEFAULT_HOST)
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--src-model", type=str, default=DEFAULT_SRC_MODEL)
+    ap.add_argument("--checkpoint", type=str, default=DEFAULT_CHECKPOINT)
+    ap.add_argument("--idle-unload-sec", type=int, default=DEFAULT_IDLE_UNLOAD_SEC)
+    ap.add_argument("--external-vram-guard-mb", type=int, default=DEFAULT_EXTERNAL_VRAM_GUARD_MB)
+    ap.add_argument("--max-cache-len", type=int, default=8192)
+    ap.add_argument("--vault-mode", type=str, default="auto", choices=["auto", "on", "off"])
+    ap.add_argument("--vault-budget", type=int, default=3584)
+    ap.add_argument("--kv-quant", type=str, default="int8", choices=["int8", "bf16"])
+    ap.add_argument("--no-speculative", action="store_true")
+    ap.add_argument("--no-hip-kernels", action="store_true")
+    args = ap.parse_args()
+
+    if args.worker:
+        _run_worker(args)
+        return
+
+    import uvicorn
+
+    manager = GPUWorkerManager(
+        src_model=args.src_model,
+        default_checkpoint=args.checkpoint,
+        idle_unload_sec=args.idle_unload_sec,
+        external_vram_guard_mb=args.external_vram_guard_mb,
+        max_cache_len=args.max_cache_len,
+        vault_mode=args.vault_mode,
+        vault_budget=args.vault_budget,
+        kv_quant=args.kv_quant,
+        no_speculative=args.no_speculative,
+        no_hip_kernels=args.no_hip_kernels,
+    )
+
+    def _cleanup(*_a: Any) -> None:
+        manager.shutdown()
+
+    signal.signal(signal.SIGTERM, lambda *a: (_cleanup(), sys.exit(0)))
+    signal.signal(signal.SIGINT, lambda *a: (_cleanup(), sys.exit(0)))
+
+    app = create_app(manager)
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    finally:
+        manager.shutdown()
+
+
+if __name__ == "__main__":
+    main()
