@@ -1359,7 +1359,76 @@ def test_all_pipelines_compile_cleanly():
         "speculative_inkling2.py",
         "vault_inkling_cache.py",
         "chat_inkling2_p2.py",
+        "prime_quant_server.py",
         "train_tinystories_10m_scratch.py",
     ):
         py_compile.compile(os.path.join(pipe_dir, fname), doraise=True)
     py_compile.compile(os.path.join(REPO_ROOT, "prime_quant", "hip_rdna4.py"), doraise=True)
+
+
+def test_inkling2_tool_call_parser_and_openai_normalization():
+    import json as _json
+    import sys as _sys
+
+    pipe_dir = os.path.join(REPO_ROOT, "pipelines")
+    if pipe_dir not in _sys.path:
+        _sys.path.insert(0, pipe_dir)
+
+    from chat_inkling2_p2 import parse_inkling_response
+    from prime_quant_server import ChatMessage, _normalize_messages
+
+    # 1. Thinking + text + multiple native tool calls
+    raw = (
+        "<|content_thinking|>Need to inspect hostname and date."
+        "<|content_text|>Checking now."
+        '<|content_invoke_tool_json|>{"name": "read_file", "args": {"path": "/etc/hostname"}}'
+        '<|content_invoke_tool_json|>{"name": "run_cmd", "arguments": {"cmd": "date"}}'
+        "<|end_message|>"
+    )
+    thinking, answer, tool_calls = parse_inkling_response(raw)
+    assert thinking == "Need to inspect hostname and date."
+    assert answer == "Checking now."
+    assert len(tool_calls) == 2
+    assert tool_calls[0]["type"] == "function"
+    assert tool_calls[0]["function"]["name"] == "read_file"
+    assert _json.loads(tool_calls[0]["function"]["arguments"]) == {"path": "/etc/hostname"}
+    assert tool_calls[1]["function"]["name"] == "run_cmd"
+    assert _json.loads(tool_calls[1]["function"]["arguments"]) == {"cmd": "date"}
+
+    # 2. Malformed tool JSON does not crash and plain text passes through
+    t2, a2, tc2 = parse_inkling_response("<|content_invoke_tool_json|>{bad json")
+    assert tc2 == [] and t2 == ""
+    t3, a3, tc3 = parse_inkling_response("plain answer")
+    assert (t3, a3, tc3) == ("", "plain answer", [])
+
+    # 3. OpenAI message normalization for coding agents (developer, assistant tool_calls, tool reply)
+    msgs = [
+        ChatMessage(role="developer", content=[{"type": "text", "text": "Be concise."}]),
+        ChatMessage(role="user", content="Read /etc/hostname"),
+        ChatMessage(
+            role="assistant",
+            content=None,
+            reasoning_content="Calling read_file",
+            tool_calls=[
+                {
+                    "id": "call_abc",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "/etc/hostname"}'},
+                }
+            ],
+        ),
+        ChatMessage(role="tool", tool_call_id="call_abc", name="read_file", content="precision-7920"),
+    ]
+    norm = _normalize_messages(msgs)
+    assert norm[0] == {"role": "system", "content": "Be concise."}
+    assert norm[2]["role"] == "assistant"
+    assert norm[2]["reasoning_content"] == "Calling read_file"
+    # Inkling's chat_template.jinja requires dict arguments (not raw JSON string)
+    assert norm[2]["tool_calls"][0]["function"]["arguments"] == {"path": "/etc/hostname"}
+    assert norm[3] == {
+        "role": "tool",
+        "tool_call_id": "call_abc",
+        "name": "read_file",
+        "content": "precision-7920",
+    }
+

@@ -50,6 +50,11 @@ CHECKPOINT_ALIASES: Dict[str, str] = {
     "inkling-2-mini-looptop8": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
     "inkling-2-mini-looptop8-rag": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
     "looptop8": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
+    "prime-quant/inkling-2-mini-abliterated": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
+    "prime-quant/inkling-2-mini-abliterated-rag": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
+    "inkling-2-mini-abliterated": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
+    "inkling-2-mini-abliterated-rag": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
+    "abliterated": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
 }
 DEFAULT_IDLE_UNLOAD_SEC = int(os.environ.get("PRIME_QUANT_IDLE_UNLOAD_SEC", "300"))
 DEFAULT_EXTERNAL_VRAM_GUARD_MB = int(os.environ.get("PRIME_QUANT_EXTERNAL_VRAM_GUARD_MB", "2560"))
@@ -336,7 +341,7 @@ def _run_worker(args: argparse.Namespace) -> None:
         from chat_inkling2_p2 import (
             Inkling2GraphEngine,
             install_inkling2_fast_ops,
-            parse_inkling_output,
+            parse_inkling_response,
         )
 
         t0 = time.time()
@@ -356,7 +361,7 @@ def _run_worker(args: argparse.Namespace) -> None:
             vault_budget=args.vault_budget,
             vault_recall=True,
             kv_quant=args.kv_quant,
-            reuse_prefix=False,
+            reuse_prefix=(args.vault_mode != "off"),
             speculative=not args.no_speculative,
             hip_kernels=not args.no_hip_kernels,
         )
@@ -409,9 +414,15 @@ def _run_worker(args: argparse.Namespace) -> None:
                 presence_penalty = float(req.get("presence_penalty", 0.0))
                 max_thinking_tokens = int(req.get("max_thinking_tokens", 0))
                 min_answer_tokens = int(req.get("min_answer_tokens", 0))
+                tools = req.get("tools", None)
+                stop_strings = req.get("stop", None)
+                do_stream = bool(req.get("stream", False))
                 seed = req.get("seed", None)
                 if seed is not None:
                     seed = int(seed)
+
+                def _emit_delta(ch: str, txt: str) -> None:
+                    _send({"event": "delta", "channel": ch, "text": txt})
 
                 raw_text, n_tok, tok_s, prefill_ms = engine.generate(
                     messages,
@@ -427,16 +438,25 @@ def _run_worker(args: argparse.Namespace) -> None:
                     min_answer_tokens=min_answer_tokens,
                     loop_guard=True,
                     seed=seed,
+                    tools=tools,
+                    on_delta=_emit_delta if do_stream else None,
+                    stop_strings=stop_strings,
                 )
-                thinking, answer = parse_inkling_output(raw_text)
-                if not answer and thinking:
+                thinking, answer, tool_calls = parse_inkling_response(raw_text)
+                if stop_strings and answer:
+                    for st_s in stop_strings:
+                        if isinstance(st_s, str) and st_s and st_s in answer:
+                            answer = answer.split(st_s, 1)[0]
+                if not answer and not tool_calls and thinking:
                     answer = thinking
                 stats = dict(engine.last_stats)
                 _send(
                     {
+                        "event": "done",
                         "ok": True,
                         "answer": answer,
                         "thinking": thinking,
+                        "tool_calls": tool_calls,
                         "raw": raw_text,
                         "n_tokens": int(n_tok),
                         "tok_s": round(float(tok_s), 2),
@@ -450,7 +470,7 @@ def _run_worker(args: argparse.Namespace) -> None:
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-                _send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                _send({"event": "done", "ok": False, "error": f"{type(exc).__name__}: {exc}"})
         else:
             _send({"ok": False, "error": f"Unknown worker op: {op!r}"})
 
@@ -766,7 +786,7 @@ class GPUWorkerManager:
 
     def generate(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         *,
         model: Optional[str] = None,
         max_new_tokens: int = 1024,
@@ -780,6 +800,9 @@ class GPUWorkerManager:
         max_thinking_tokens: int = 0,
         min_answer_tokens: int = 0,
         seed: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        stop: Optional[List[str]] = None,
+        on_delta: Optional[Any] = None,
         force: bool = False,
         track_cloud_savings: bool = False,
         savings_mode: str = "compress",
@@ -789,7 +812,7 @@ class GPUWorkerManager:
             self._busy = True
             try:
                 self._ensure_loaded_locked(ckpt, force=force)
-                payload = {
+                payload: Dict[str, Any] = {
                     "op": "generate",
                     "messages": messages,
                     "max_new_tokens": int(max_new_tokens),
@@ -803,15 +826,32 @@ class GPUWorkerManager:
                     "max_thinking_tokens": int(max_thinking_tokens),
                     "min_answer_tokens": int(min_answer_tokens),
                     "seed": seed,
+                    "stream": on_delta is not None,
                 }
+                if tools:
+                    payload["tools"] = tools
+                if stop:
+                    payload["stop"] = stop
                 assert self._w_in is not None and self._w_out is not None
                 self._w_in.write(json.dumps(payload, ensure_ascii=False) + "\n")
                 self._w_in.flush()
-                resp_line = self._w_out.readline()
-                if not resp_line:
-                    self._unload_locked()
-                    raise RuntimeError(f"GPU worker crashed during inference. See {WORKER_LOG_PATH}")
-                res = json.loads(resp_line)
+                res: Optional[Dict[str, Any]] = None
+                while True:
+                    resp_line = self._w_out.readline()
+                    if not resp_line:
+                        self._unload_locked()
+                        raise RuntimeError(f"GPU worker crashed during inference. See {WORKER_LOG_PATH}")
+                    msg = json.loads(resp_line)
+                    if msg.get("event") == "delta":
+                        if on_delta is not None:
+                            try:
+                                on_delta(str(msg.get("channel", "content")), str(msg.get("text", "")))
+                            except Exception:
+                                pass
+                        continue
+                    res = msg
+                    break
+                assert res is not None
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error", "Unknown GPU worker error"))
 
@@ -876,13 +916,19 @@ class GPUWorkerManager:
 # =============================================================================
 
 try:
-    from pydantic import BaseModel, Field
+    from pydantic import BaseModel, ConfigDict, Field
 
     class ChatMessage(BaseModel):
+        model_config = ConfigDict(extra="allow")
         role: str
-        content: Any
+        content: Any = ""
+        name: Optional[str] = None
+        tool_call_id: Optional[str] = None
+        tool_calls: Optional[List[Dict[str, Any]]] = None
+        reasoning_content: Optional[str] = None
 
     class ChatCompletionRequest(BaseModel):
+        model_config = ConfigDict(extra="allow")
         model: str = "prime-quant/inkling-2-mini"
         messages: List[ChatMessage]
         max_tokens: Optional[int] = None
@@ -891,13 +937,19 @@ try:
         top_p: float = 1.0
         top_k: int = 0
         min_p: float = 0.0
+        presence_penalty: float = 0.0
+        frequency_penalty: float = 0.0
         seed: Optional[int] = None
         stream: bool = False
+        stream_options: Optional[Dict[str, Any]] = None
+        stop: Optional[Any] = None
+        tools: Optional[List[Dict[str, Any]]] = None
+        tool_choice: Optional[Any] = None
         # PRIME-Quant / Inkling-2 extensions
         reasoning_effort: str = "low"
-        max_thinking_tokens: int = 768
+        max_thinking_tokens: int = 1024
         min_answer_tokens: int = 0
-        include_reasoning: bool = False
+        include_reasoning: bool = True
         force_gpu: bool = False
         # Cross-Conversation RAG extensions (0 MB VRAM CPU ONNX + FTS5)
         use_rag: Any = False  # False | True | "auto"
@@ -1029,30 +1081,83 @@ def _resolve_rag_mode(use_rag: Any, model: Optional[str], rag_min_score: Optiona
     return False, 0.0
 
 
+def _normalize_messages(msgs: List[ChatMessage]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for m in msgs:
+        content = m.content
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") in ("text", "input_text", None):
+                    parts.append(str(item.get("text", "")))
+                elif isinstance(item, str):
+                    parts.append(item)
+            content = "\n".join(parts)
+        else:
+            content = "" if content is None else str(content)
+
+        raw_role = str(m.role or "user").strip().lower()
+        if raw_role == "developer":
+            role = "system"
+        elif raw_role in ("system", "user", "assistant", "tool"):
+            role = raw_role
+        else:
+            role = "user"
+
+        entry: Dict[str, Any] = {"role": role, "content": content}
+        if m.name:
+            entry["name"] = str(m.name)
+        if role == "tool" and m.tool_call_id:
+            entry["tool_call_id"] = str(m.tool_call_id)
+        if role == "assistant" and m.reasoning_content:
+            entry["reasoning_content"] = str(m.reasoning_content)
+        if role == "assistant" and m.tool_calls:
+            norm_tcs: List[Dict[str, Any]] = []
+            for tc in m.tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                if not isinstance(fn, dict) or not fn.get("name"):
+                    continue
+                raw_args = fn.get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                    except Exception:
+                        parsed_args = {"raw": raw_args}
+                elif isinstance(raw_args, dict):
+                    parsed_args = raw_args
+                else:
+                    parsed_args = {}
+                if not isinstance(parsed_args, dict):
+                    parsed_args = {"value": parsed_args}
+                tc_obj: Dict[str, Any] = {
+                    "type": tc.get("type", "function"),
+                    "function": {"name": str(fn["name"]), "arguments": parsed_args},
+                }
+                if tc.get("id"):
+                    tc_obj["id"] = str(tc["id"])
+                norm_tcs.append(tc_obj)
+            if norm_tcs:
+                entry["tool_calls"] = norm_tcs
+        out.append(entry)
+    return out
+
+
 def create_app(manager: GPUWorkerManager):
     import asyncio
     from fastapi import Body, FastAPI, HTTPException
+    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import StreamingResponse
 
-    app = FastAPI(title="PRIME-Quant Inkling-2-Mini Local Server", version="1.2.0")
-
-    def _normalize_messages(msgs: List[ChatMessage]) -> List[Dict[str, str]]:
-        out: List[Dict[str, str]] = []
-        for m in msgs:
-            content = m.content
-            if isinstance(content, list):
-                parts = []
-                for item in content:
-                    if isinstance(item, dict) and item.get("type") == "text":
-                        parts.append(str(item.get("text", "")))
-                    elif isinstance(item, str):
-                        parts.append(item)
-                content = "\n".join(parts)
-            else:
-                content = "" if content is None else str(content)
-            role = m.role if m.role in ("system", "user", "assistant") else "user"
-            out.append({"role": role, "content": content})
-        return out
+    app = FastAPI(title="PRIME-Quant Inkling-2-Mini Local Server", version="1.3.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -1219,6 +1324,8 @@ def create_app(manager: GPUWorkerManager):
             "inkling-2-mini-maxcomp",
             "inkling-2-mini-looptop8",
             "inkling-2-mini-looptop8-rag",
+            "prime-quant/inkling-2-mini-abliterated",
+            "prime-quant/inkling-2-mini-abliterated-rag",
         ):
             models.append(
                 {
@@ -1331,32 +1438,190 @@ def create_app(manager: GPUWorkerManager):
         rag_meta: Optional[Dict[str, Any]] = None
         do_rag, min_score = _resolve_rag_mode(req.use_rag, req.model, req.rag_min_score)
         if do_rag:
-            last_user = next((m["content"] for m in reversed(msgs) if m["role"] == "user" and m["content"].strip()), "")
-            q_text = req.rag_query or last_user[:800]
-            rag_res = await asyncio.to_thread(
-                _retrieve_rag_context,
-                q_text,
-                top_k=req.rag_top_k,
-                mode=req.rag_mode,
-                source_types=req.rag_source_types,
-                conversation_id=req.rag_conversation_id,
-                date_from=req.rag_date_from,
-                date_to=req.rag_date_to,
-                max_chars=req.rag_max_chars,
-                min_dense_score=min_score,
-                auto_sync=req.rag_auto_sync,
-            )
-            if rag_res.get("used"):
-                msgs = _inject_rag_into_messages(msgs, rag_res["context_block"])
-            rag_meta = {k: v for k, v in rag_res.items() if k != "context_block"}
+            # Anchor RAG query to the initial user task message during multi-turn tool sessions
+            # so the system prompt stays byte-identical across tool turns (enabling KV prefix reuse!).
+            has_tool_turns = any(m["role"] == "tool" or m.get("tool_calls") for m in msgs)
+            if has_tool_turns:
+                q_src = next((m["content"] for m in msgs if m["role"] == "user" and str(m["content"]).strip()), "")
+            else:
+                q_src = next((m["content"] for m in reversed(msgs) if m["role"] == "user" and str(m["content"]).strip()), "")
+            q_text = req.rag_query or str(q_src)[:800]
+            if len(q_text.strip()) >= 8:
+                rag_res = await asyncio.to_thread(
+                    _retrieve_rag_context,
+                    q_text,
+                    top_k=req.rag_top_k,
+                    mode=req.rag_mode,
+                    source_types=req.rag_source_types,
+                    conversation_id=req.rag_conversation_id,
+                    date_from=req.rag_date_from,
+                    date_to=req.rag_date_to,
+                    max_chars=req.rag_max_chars,
+                    min_dense_score=min_score,
+                    auto_sync=req.rag_auto_sync,
+                )
+                if rag_res.get("used"):
+                    msgs = _inject_rag_into_messages(msgs, rag_res["context_block"])
+                rag_meta = {k: v for k, v in rag_res.items() if k != "context_block"}
 
-        max_toks = req.max_completion_tokens or req.max_tokens or 2048
+        max_toks = req.max_completion_tokens or req.max_tokens or 4096
         eff, think_cap, total_budget, min_ans = _resolve_budgets(
             int(max_toks),
             req.reasoning_effort,
             int(req.max_thinking_tokens),
             int(req.min_answer_tokens),
         )
+        stop_list: Optional[List[str]] = None
+        if isinstance(req.stop, str) and req.stop:
+            stop_list = [req.stop]
+        elif isinstance(req.stop, list):
+            stop_list = [str(s) for s in req.stop if isinstance(s, str) and s]
+
+        comp_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+
+        if req.stream:
+            loop = asyncio.get_running_loop()
+            q_events: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+            def _on_delta(ch: str, txt: str) -> None:
+                loop.call_soon_threadsafe(q_events.put_nowait, ("delta", (ch, txt)))
+
+            def _run_stream_job() -> None:
+                try:
+                    r = manager.generate(
+                        msgs,
+                        model=req.model,
+                        max_new_tokens=total_budget,
+                        reasoning_effort=eff,
+                        temperature=req.temperature,
+                        top_p=req.top_p,
+                        top_k=req.top_k,
+                        min_p=req.min_p,
+                        presence_penalty=req.presence_penalty,
+                        max_thinking_tokens=think_cap,
+                        min_answer_tokens=min_ans,
+                        seed=req.seed,
+                        tools=req.tools,
+                        stop=stop_list,
+                        on_delta=_on_delta,
+                        force=req.force_gpu,
+                        track_cloud_savings=True,
+                        savings_mode="chat_offload",
+                    )
+                    loop.call_soon_threadsafe(q_events.put_nowait, ("done", r))
+                except Exception as exc:
+                    loop.call_soon_threadsafe(q_events.put_nowait, ("error", exc))
+
+            threading.Thread(target=_run_stream_job, daemon=True).start()
+
+            async def _sse_gen():
+                role_sent = False
+                streamed_content = False
+                head_chunk = {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req.model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(head_chunk, ensure_ascii=False)}\n\n"
+                role_sent = True
+
+                while True:
+                    ev_kind, payload = await q_events.get()
+                    if ev_kind == "delta":
+                        ch, txt = payload
+                        if not txt:
+                            continue
+                        if ch == "reasoning":
+                            if not req.include_reasoning:
+                                continue
+                            delta_obj = {"reasoning_content": txt}
+                        else:
+                            streamed_content = True
+                            delta_obj = {"content": txt}
+                        chunk = {
+                            "id": comp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": req.model,
+                            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    elif ev_kind == "error":
+                        err_chunk = {
+                            "id": comp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": req.model,
+                            "choices": [{"index": 0, "delta": {"content": f"\n[Inkling Server Error: {payload}]"}, "finish_reason": "stop"}],
+                        }
+                        yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+                    elif ev_kind == "done":
+                        res = payload
+                        stats = res.get("stats") or {}
+                        p_toks = int(stats.get("prompt_tokens", 0))
+                        c_toks = int(res["n_tokens"])
+                        tool_calls = res.get("tool_calls") or []
+                        content = res.get("answer", "")
+                        if tool_calls:
+                            tc_deltas = [
+                                {
+                                    "index": idx,
+                                    "id": tc["id"],
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc["function"]["name"],
+                                        "arguments": tc["function"]["arguments"],
+                                    },
+                                }
+                                for idx, tc in enumerate(tool_calls)
+                            ]
+                            tc_chunk = {
+                                "id": comp_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": req.model,
+                                "choices": [{"index": 0, "delta": {"tool_calls": tc_deltas}, "finish_reason": None}],
+                            }
+                            yield f"data: {json.dumps(tc_chunk, ensure_ascii=False)}\n\n"
+                            finish_reason = "tool_calls"
+                        else:
+                            if not streamed_content and content:
+                                fb_chunk = {
+                                    "id": comp_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": req.model,
+                                    "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
+                                }
+                                yield f"data: {json.dumps(fb_chunk, ensure_ascii=False)}\n\n"
+                            finish_reason = "stop" if stats.get("finish_reason") == "stop" else "length"
+
+                        end_chunk = {
+                            "id": comp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": req.model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                            "usage": {
+                                "prompt_tokens": p_toks,
+                                "completion_tokens": c_toks,
+                                "total_tokens": p_toks + c_toks,
+                            },
+                        }
+                        yield f"data: {json.dumps(end_chunk, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+
+            return StreamingResponse(
+                _sse_gen(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
         try:
             res = await asyncio.to_thread(
@@ -1369,9 +1634,12 @@ def create_app(manager: GPUWorkerManager):
                 top_p=req.top_p,
                 top_k=req.top_k,
                 min_p=req.min_p,
+                presence_penalty=req.presence_penalty,
                 max_thinking_tokens=think_cap,
                 min_answer_tokens=min_ans,
                 seed=req.seed,
+                tools=req.tools,
+                stop=stop_list,
                 force=req.force_gpu,
                 track_cloud_savings=True,
                 savings_mode="chat_offload",
@@ -1380,37 +1648,19 @@ def create_app(manager: GPUWorkerManager):
             code = 503 if "GPU_BUSY" in str(exc) else 500
             raise HTTPException(status_code=code, detail=str(exc))
 
-        comp_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-        created = int(time.time())
         stats = res.get("stats") or {}
         p_toks = int(stats.get("prompt_tokens", 0))
         c_toks = int(res["n_tokens"])
-        finish_reason = "stop" if stats.get("finish_reason") == "stop" else "length"
-        content = res["answer"]
+        tool_calls = res.get("tool_calls") or []
+        content = res.get("answer", "")
+        if tool_calls:
+            finish_reason = "tool_calls"
+        else:
+            finish_reason = "stop" if stats.get("finish_reason") == "stop" else "length"
 
-        if req.stream:
-            async def _sse_gen():
-                chunk0 = {
-                    "id": comp_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": req.model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}],
-                }
-                yield f"data: {json.dumps(chunk0, ensure_ascii=False)}\n\n"
-                chunk1 = {
-                    "id": comp_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": req.model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                }
-                yield f"data: {json.dumps(chunk1, ensure_ascii=False)}\n\n"
-                yield "data: [DONE]\n\n"
-
-            return StreamingResponse(_sse_gen(), media_type="text/event-stream")
-
-        msg_obj: Dict[str, Any] = {"role": "assistant", "content": content}
+        msg_obj: Dict[str, Any] = {"role": "assistant", "content": content if content else (None if tool_calls else "")}
+        if tool_calls:
+            msg_obj["tool_calls"] = tool_calls
         if req.include_reasoning and res.get("thinking"):
             msg_obj["reasoning_content"] = res["thinking"]
 

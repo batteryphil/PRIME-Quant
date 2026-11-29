@@ -227,15 +227,62 @@ def fuse_inkling2_model_weights(model: Inkling2LoopForConditionalGeneration) -> 
     torch.cuda.empty_cache()
 
 
-def parse_inkling_output(raw_text: str) -> Tuple[str, str]:
-    """Splits raw Inkling-2 output into `(thinking, answer)` strings."""
-    thinks = re.findall(r"<\|content_thinking\|>(.*?)(?:<\|end_message\|>|$)", raw_text, flags=re.DOTALL)
-    answers = re.findall(r"<\|content_text\|>(.*?)(?:<\|end_message\|>|<\|content_model_end_sampling\|>|$)", raw_text, flags=re.DOTALL)
+def parse_inkling_response(raw_text: str) -> Tuple[str, str, List[Dict[str, object]]]:
+    """Splits raw Inkling-2 output into `(thinking, answer, openai_tool_calls)` matching `response_template`."""
+    import json as _json
+    import uuid as _uuid
+
+    end_pat = r"(?=<\|(?:end_message|content_model_end_sampling|content_[a-z_]+)\|>|$)"
+    thinks = re.findall(rf"<\|content_thinking\|>(.*?){end_pat}", raw_text, flags=re.DOTALL)
+    answers = re.findall(
+        rf"<\|content_(?:text|tool_error|invoke_tool_text)\|>(.*?){end_pat}",
+        raw_text,
+        flags=re.DOTALL,
+    )
+    tool_raws = re.findall(
+        rf"<\|content_invoke_tool_json\|>(.*?){end_pat}",
+        raw_text,
+        flags=re.DOTALL,
+    )
     thinking = "\n".join(t.strip() for t in thinks if t.strip())
     answer = "\n".join(a.strip() for a in answers if a.strip())
-    if not thinking and not answer:
+
+    tool_calls: List[Dict[str, object]] = []
+    for raw_tc in tool_raws:
+        s = raw_tc.strip()
+        if not s:
+            continue
+        try:
+            obj = _json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = str(obj.get("name", "")).strip()
+        if not name:
+            continue
+        args = obj.get("args", obj.get("arguments", {}))
+        if isinstance(args, str):
+            args_str = args
+        else:
+            args_str = _json.dumps(args if args is not None else {}, ensure_ascii=False)
+        tool_calls.append(
+            {
+                "id": f"call_{_uuid.uuid4().hex[:16]}",
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            }
+        )
+
+    if not thinking and not answer and not tool_calls:
         cleaned = re.sub(r"<\|[^|]+\|>", "", raw_text).strip()
-        return "", cleaned
+        return "", cleaned, []
+    return thinking, answer, tool_calls
+
+
+def parse_inkling_output(raw_text: str) -> Tuple[str, str]:
+    """Splits raw Inkling-2 output into `(thinking, answer)` strings."""
+    thinking, answer, _ = parse_inkling_response(raw_text)
     return thinking, answer
 
 
@@ -1403,6 +1450,8 @@ class Inkling2GraphEngine:
         loop_guard: bool = True,
         seed: Optional[int] = None,
         tools: Optional[List[Dict[str, object]]] = None,
+        on_delta: Optional[object] = None,
+        stop_strings: Optional[List[str]] = None,
     ) -> Tuple[str, int, float, float]:
         """
         Generates response via single-graph HIP/CUDA-Graph replay (+ optional Exact Lossless
@@ -1595,16 +1644,68 @@ class Inkling2GraphEngine:
         finish_reason = "cache_full" if (not use_vault and cache_room <= int(max_new_tokens)) else "length"
 
         close_think_seq = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL] if tools else [TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT]
+        _stops = [s for s in (stop_strings or []) if isinstance(s, str) and s]
+        _s_think_ids: List[int] = []
+        _s_think_sent = 0
+        _s_ans_ids: List[int] = []
+        _s_ans_sent = 0
+
+        def _flush_stream(kind: str, force: bool = False) -> bool:
+            nonlocal _s_think_sent, _s_ans_sent, finish_reason
+            if on_delta is None and not _stops:
+                return False
+            if kind == "reasoning":
+                if not _s_think_ids or (not force and (len(_s_think_ids) & 3) != 0):
+                    return False
+                full = self.tokenizer.decode(_s_think_ids, skip_special_tokens=True)
+                if not force and full.endswith("\ufffd"):
+                    return False
+                delta = full[_s_think_sent:]
+                if delta:
+                    _s_think_sent = len(full)
+                    if on_delta is not None:
+                        on_delta("reasoning", delta)
+                return False
+            if not _s_ans_ids or (not force and (len(_s_ans_ids) & 3) != 0 and not _stops):
+                return False
+            full = self.tokenizer.decode(_s_ans_ids, skip_special_tokens=True)
+            if not force and full.endswith("\ufffd"):
+                return False
+            hit_stop = False
+            cut_pos = len(full)
+            if _stops:
+                for st_s in _stops:
+                    idx = full.find(st_s)
+                    if idx != -1 and idx < cut_pos:
+                        cut_pos = idx
+                        hit_stop = True
+            safe_end = cut_pos
+            if not hit_stop and _stops and not force:
+                max_hold = max(len(st_s) for st_s in _stops) - 1
+                safe_end = max(_s_ans_sent, len(full) - max_hold)
+            delta = full[_s_ans_sent:safe_end]
+            if delta:
+                _s_ans_sent = safe_end
+                if on_delta is not None:
+                    on_delta("content", delta)
+            if hit_stop:
+                finish_reason = "stop"
+                return True
+            return False
 
         def _handle_emitted_token(nxt: int) -> bool:
             nonlocal in_thinking, in_answer, total_think_tokens, completed_answer_blocks
             nonlocal thinking_closed_by_guard, thinking_capped, loop_broken, grace_left, forced_queue, finish_reason
+            nonlocal _s_think_sent, _s_ans_sent
             gen_ids.append(nxt)
             if nxt == self.eos_id:
+                _flush_stream("reasoning", force=True)
+                _flush_stream("content", force=True)
                 finish_reason = "stop"
                 return True
 
             if nxt == TOK_CONTENT_THINKING:
+                _flush_stream("content", force=True)
                 in_answer = False
                 if thinking_closed_by_guard or (eff_max_think > 0 and total_think_tokens >= eff_max_think):
                     if completed_answer_blocks > 0:
@@ -1618,12 +1719,19 @@ class Inkling2GraphEngine:
                 else:
                     in_thinking = True
                     think_tokens.clear()
+                    _s_think_ids.clear()
+                    _s_think_sent = 0
                     grace_left = -1
             elif nxt == TOK_CONTENT_TEXT:
+                _flush_stream("reasoning", force=True)
                 in_thinking = False
                 in_answer = True
+                _s_ans_ids.clear()
+                _s_ans_sent = 0
                 grace_left = -1
             elif nxt == TOK_END_MESSAGE:
+                _flush_stream("reasoning", force=True)
+                _flush_stream("content", force=True)
                 if in_answer and answer_tokens:
                     completed_answer_blocks += 1
                 in_thinking = False
@@ -1632,8 +1740,12 @@ class Inkling2GraphEngine:
             elif in_thinking:
                 think_tokens.append(nxt)
                 total_think_tokens += 1
+                if on_delta is not None:
+                    _s_think_ids.append(nxt)
+                    _flush_stream("reasoning", force=False)
                 hit_loop = loop_guard and len(think_tokens) >= 48 and _detect_token_loop(think_tokens)
                 if hit_loop:
+                    _flush_stream("reasoning", force=True)
                     in_thinking = False
                     thinking_closed_by_guard = True
                     loop_broken = True
@@ -1645,6 +1757,7 @@ class Inkling2GraphEngine:
                     tok_piece = self.tokenizer.decode([nxt], skip_special_tokens=False)
                     at_boundary = any(ch in tok_piece for ch in ("\n", ".", "!", "?"))
                     if at_boundary or grace_left == 0:
+                        _flush_stream("reasoning", force=True)
                         in_thinking = False
                         thinking_closed_by_guard = True
                         thinking_capped = True
@@ -1654,7 +1767,12 @@ class Inkling2GraphEngine:
                         grace_left -= 1
             elif in_answer:
                 answer_tokens.append(nxt)
+                if on_delta is not None or _stops:
+                    _s_ans_ids.append(nxt)
+                    if _flush_stream("content", force=False):
+                        return True
                 if loop_guard and len(answer_tokens) >= 160 and _detect_token_loop(answer_tokens, min_period=24, max_period=64, min_repeats=5):
+                    _flush_stream("content", force=True)
                     loop_broken = True
                     finish_reason = "answer_loop"
                     return True
@@ -1810,6 +1928,8 @@ class Inkling2GraphEngine:
                     if stop_now:
                         break
 
+            _flush_stream("reasoning", force=True)
+            _flush_stream("content", force=True)
             torch.cuda.synchronize()
             dt = time.time() - t0
             n_dec = max(1, len(gen_ids) - 1)
