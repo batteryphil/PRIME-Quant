@@ -1538,6 +1538,8 @@ def create_app(manager: GPUWorkerManager):
                             if not req.include_reasoning:
                                 continue
                             delta_obj = {"reasoning_content": txt}
+                        elif ch == "tool_progress":
+                            delta_obj = {"tool_progress": txt}
                         else:
                             streamed_content = True
                             delta_obj = {"content": txt}

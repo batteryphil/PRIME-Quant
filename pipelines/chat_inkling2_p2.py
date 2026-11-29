@@ -86,6 +86,7 @@ TOK_CONTENT_TEXT = 200004
 TOK_END_SAMPLING = 200006
 TOK_CONTENT_THINKING = 200008
 TOK_END_MESSAGE = 200010
+TOK_CONTENT_INVOKE_TOOL_JSON = 200049
 
 _GRAPH_POS: List[Optional[torch.Tensor]] = [None]
 _PREFILL_KV_LEN: List[Optional[int]] = [None]
@@ -1649,6 +1650,8 @@ class Inkling2GraphEngine:
         _s_think_sent = 0
         _s_ans_ids: List[int] = []
         _s_ans_sent = 0
+        in_tool_json = False
+        tool_json_tokens = 0
 
         def _flush_stream(kind: str, force: bool = False) -> bool:
             nonlocal _s_think_sent, _s_ans_sent, finish_reason
@@ -1694,19 +1697,21 @@ class Inkling2GraphEngine:
             return False
 
         def _handle_emitted_token(nxt: int) -> bool:
-            nonlocal in_thinking, in_answer, total_think_tokens, completed_answer_blocks
+            nonlocal in_thinking, in_answer, in_tool_json, tool_json_tokens, total_think_tokens, completed_answer_blocks
             nonlocal thinking_closed_by_guard, thinking_capped, loop_broken, grace_left, forced_queue, finish_reason
             nonlocal _s_think_sent, _s_ans_sent
             gen_ids.append(nxt)
             if nxt == self.eos_id:
                 _flush_stream("reasoning", force=True)
                 _flush_stream("content", force=True)
+                in_tool_json = False
                 finish_reason = "stop"
                 return True
 
             if nxt == TOK_CONTENT_THINKING:
                 _flush_stream("content", force=True)
                 in_answer = False
+                in_tool_json = False
                 if thinking_closed_by_guard or (eff_max_think > 0 and total_think_tokens >= eff_max_think):
                     if completed_answer_blocks > 0:
                         gen_ids.pop()  # drop stray <|content_thinking|>
@@ -1725,10 +1730,21 @@ class Inkling2GraphEngine:
             elif nxt == TOK_CONTENT_TEXT:
                 _flush_stream("reasoning", force=True)
                 in_thinking = False
+                in_tool_json = False
                 in_answer = True
                 _s_ans_ids.clear()
                 _s_ans_sent = 0
                 grace_left = -1
+            elif nxt == TOK_CONTENT_INVOKE_TOOL_JSON:
+                _flush_stream("reasoning", force=True)
+                _flush_stream("content", force=True)
+                in_thinking = False
+                in_answer = False
+                in_tool_json = True
+                tool_json_tokens = 0
+                grace_left = -1
+                if on_delta is not None:
+                    on_delta("tool_progress", "0")
             elif nxt == TOK_END_MESSAGE:
                 _flush_stream("reasoning", force=True)
                 _flush_stream("content", force=True)
@@ -1736,7 +1752,12 @@ class Inkling2GraphEngine:
                     completed_answer_blocks += 1
                 in_thinking = False
                 in_answer = False
+                in_tool_json = False
                 grace_left = -1
+            elif in_tool_json:
+                tool_json_tokens += 1
+                if on_delta is not None and (tool_json_tokens % 24 == 0):
+                    on_delta("tool_progress", str(tool_json_tokens))
             elif in_thinking:
                 think_tokens.append(nxt)
                 total_think_tokens += 1
