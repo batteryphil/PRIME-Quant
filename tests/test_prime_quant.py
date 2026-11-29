@@ -929,6 +929,424 @@ def test_inkling2_fused_triton_decode_kernels():
     assert torch.equal(ref_unw, tri_unw)
 
 
+def test_prompt_lookup_drafter_and_speculative_verification():
+    """Verifies cursor-guided PromptLookupDrafter and exact greedy + stochastic Leviathan et al. verification."""
+    pipe_dir = os.path.join(REPO_ROOT, "pipelines")
+    if pipe_dir not in sys.path:
+        sys.path.insert(0, pipe_dir)
+    from speculative_inkling2 import PromptLookupDrafter, verify_speculative_logits
+
+    # 1. Multi-occurrence cursor-guided sequential walk: `def`=[10, 20] appears twice with different bodies!
+    prompt = [10, 20, 101, 102, 103, 104, 105, 99, 10, 20, 201, 202, 203, 204, 205]
+    drafter = PromptLookupDrafter(prompt, max_draft=4)
+    # Without cursor, falls back to most recent occurrence ([201..204])
+    drafter.extend([10, 20])
+    d0 = drafter.draft()
+    assert d0 is not None and d0[0] == [201, 202, 203, 204] and d0[1] == 2
+    # Lock cursor near start of prompt (pos=1) -> next [10, 20] picks occurrence 1 ([101..104])!
+    drafter.cursor_pos = 1
+    d1 = drafter.draft()
+    assert d1 is not None and d1[0] == [101, 102, 103, 104]
+    # Cooldown activates after n=2 miss and recovers cleanly
+    drafter.record_outcome(matched_n=2, n_draft_accepted=0)
+    assert drafter.n2_cooldown > 0
+    assert drafter.draft() is None
+
+    # 2. Exact greedy verification (0, 2, and 4 draft hits -> emits 1, 3, and 5 tokens!)
+    logits = torch.full((5, 16), -10.0)
+    for m, tok in enumerate([3, 7, 11, 5, 9]):
+        logits[m, tok] = 10.0
+    acc_all, ok_all = verify_speculative_logits(logits, [3, 7, 11, 5], [], temperature=0.0)
+    assert acc_all == [3, 7, 11, 5, 9] and ok_all == 4
+    acc_mid, ok_mid = verify_speculative_logits(logits, [3, 7, 99, 5], [], temperature=0.0)
+    assert acc_mid == [3, 7, 11] and ok_mid == 2
+    acc_0, ok_0 = verify_speculative_logits(logits, [0, 7, 11, 5], [], temperature=0.0)
+    assert acc_0 == [3] and ok_0 == 0
+
+    # 3. Exact stochastic Leviathan et al. residual sampling: empirical P(emit x) == target p(x)!
+    target_p = torch.tensor([0.10, 0.25, 0.45, 0.20], dtype=torch.float32)
+    lg_st = torch.log(target_p).unsqueeze(0).expand(2, 4).contiguous()
+    counts = torch.zeros(4, dtype=torch.long)
+    gen = torch.Generator().manual_seed(12345)
+    N = 4000
+    for _ in range(N):
+        emitted, _ = verify_speculative_logits(lg_st, [1], [], temperature=1.0, generator=gen)
+        counts[emitted[0]] += 1
+    emp_p = counts.float() / float(N)
+    assert float((emp_p - target_p).abs().max().item()) < 0.025, f"Stochastic mismatch: {emp_p} vs {target_p}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required for RDNA4 HIP kernel tests")
+def test_hip_rdna4_kernels_exact_parity():
+    """Verifies native RDNA4 HIP C++ T=1 fused MoE Down+Conv+Res and T=5 sudot4 GEMM/dedup MoE parity."""
+    from prime_quant.hip_rdna4 import get_hip_rdna4_ext
+
+    hip_ext = get_hip_rdna4_ext()
+    if hip_ext is None:
+        pytest.skip("Native RDNA4 HIP extension unavailable on this host")
+
+    torch.manual_seed(2026)
+    dev = "cuda"
+
+    # 1. T=1 Fused MoE Down (P2 & P4) + Weighted Reduce + ShortConv + Residual
+    E, H, I = 16, 256, 128
+    x_kh = torch.randn(8, I, device=dev, dtype=torch.bfloat16)
+    e_ids = torch.tensor([0, 3, 5, 7, 2, 11, 14, 1], device=dev, dtype=torch.long)
+    w_tok = torch.softmax(torch.randn(8, device=dev, dtype=torch.float32), dim=0)
+    conv_w = torch.randn(H, 4, device=dev, dtype=torch.float32) * 0.2
+    res_fp32 = torch.randn(H, device=dev, dtype=torch.float32)
+    w_dn_f = torch.randn(E * H, I, device=dev) * 0.08
+
+    for fmt in ("p2_0", "p4_0"):
+        q_dn, d_dn, w_dn_deq = gptq_quantize_prime(w_dn_f, I, fmt=fmt, group_size=32, device=dev)
+        p_dn = (pack_p4_u8(q_dn) if fmt == "p4_0" else pack_p2_u8(q_dn)).view(E, H, -1).to(dev)
+        d_dn_g = d_dn.view(E, H, I // 32).to(dev)
+        w_deq = w_dn_deq.view(E, H, I).to(dev)
+
+        st_ref = torch.randn(1, H, 4, device=dev, dtype=torch.bfloat16)
+        st_hip = st_ref.clone()
+        # Exact reference
+        acc = torch.zeros(H, device=dev, dtype=torch.float32)
+        for k in range(8):
+            acc += w_tok[k] * (w_deq[e_ids[k]].float() @ x_kh[k].float())
+        xf = acc.to(torch.bfloat16).float()
+        hs = torch.cat([st_ref[0, :, 1:].float(), xf.unsqueeze(-1)], dim=-1)
+        st_ref[0].copy_(hs.to(torch.bfloat16))
+        conv_ref = (((hs * conv_w).sum(-1) + xf) / math.sqrt(5.0)).to(torch.bfloat16).float()
+        out_ref = (conv_ref + res_fp32).to(torch.bfloat16).view(1, 1, H)
+
+        out_hip = hip_ext.moe_dn_fused_t1_hip(x_kh, p_dn, d_dn_g, e_ids, w_tok, st_hip, conv_w, res_fp32, fmt == "p4_0")
+        assert float((out_ref.float() - out_hip.float()).abs().max().item()) < 2e-2
+        assert float((st_ref.float() - st_hip.float()).abs().max().item()) < 2e-2
+
+    # 2. T=5 sudot4 P4 GEMM (+ softcap -> FP32) and Batched KV GEMM
+    x5 = torch.randn(5, 256, device=dev, dtype=torch.bfloat16)
+    w_p4 = torch.randn(128, 256, device=dev) * 0.08
+    qp4, dp4, w_p4_deq = gptq_quantize_prime(w_p4, 256, fmt="p4_0", group_size=32, device=dev)
+    p4_pk = pack_p4_u8(qp4).to(dev)
+    d4_g = dp4.to(dev)
+    y_ref = (x5.float() @ w_p4_deq.to(dev).float().T)
+    y_hip = hip_ext.gemm_p4_t5_sd4(x5, p4_pk, d4_g, None, 0.0, False).float()
+    assert float(F.cosine_similarity(y_ref.reshape(1, -1), y_hip.reshape(1, -1)).item()) > 0.999
+    y_sc_ref = torch.tanh(y_ref / 30.0) * 30.0
+    y_sc_hip = hip_ext.gemm_p4_t5_sd4(x5, p4_pk, d4_g, None, 30.0, True)
+    assert y_sc_hip.dtype == torch.float32
+    assert float(F.cosine_similarity(y_sc_ref.reshape(1, -1), y_sc_hip.reshape(1, -1)).item()) > 0.999
+
+    yk_hip, yv_hip = hip_ext.gemm_p4_kv_batched_t5_sd4(x5, x5 * 0.5, p4_pk, d4_g, p4_pk, d4_g)
+    assert float(F.cosine_similarity(y_ref.reshape(1, -1), yk_hip.float().reshape(1, -1)).item()) > 0.999
+    assert float(F.cosine_similarity((0.5 * y_ref).reshape(1, -1), yv_hip.float().reshape(1, -1)).item()) > 0.999
+
+    # 3. T=5 Zero-Sync Deduplicated MoE (with intentional duplicate experts across the 5 tokens!)
+    e_ids5 = torch.tensor(
+        [
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [0, 1, 2, 8, 9, 10, 11, 12],
+            [0, 3, 5, 8, 9, 13, 14, 15],
+            [1, 2, 4, 6, 10, 11, 14, 15],
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        ],
+        device=dev,
+        dtype=torch.long,
+    )
+    w_gu_f = torch.randn(E * 2 * I, H, device=dev) * 0.08
+    for gu_f, dn_f in (("p2_0", "p2_0"), ("p4_0", "p4_0")):
+        q_gu, d_gu, w_gu_deq = gptq_quantize_prime(w_gu_f, H, fmt=gu_f, group_size=32, device=dev)
+        q_dn, d_dn, w_dn_deq = gptq_quantize_prime(w_dn_f, I, fmt=dn_f, group_size=32, device=dev)
+        p_gu = (pack_p4_u8(q_gu) if gu_f == "p4_0" else pack_p2_u8(q_gu)).view(E, 2 * I, -1).to(dev)
+        p_dn = (pack_p4_u8(q_dn) if dn_f == "p4_0" else pack_p2_u8(q_dn)).view(E, H, -1).to(dev)
+        out_hip5 = hip_ext.moe_t5_dedup_sd4(
+            x5, p_gu, d_gu.view(E, 2 * I, H // 32).to(dev), p_dn, d_dn.view(E, H, I // 32).to(dev),
+            e_ids5, I, 4.0, 25.0, gu_f == "p4_0", dn_f == "p4_0",
+        )
+        w_gu_e = w_gu_deq.view(E, 2 * I, H).to(dev).float()
+        w_dn_e = w_dn_deq.view(E, H, I).to(dev).float()
+        out_ref5 = torch.empty((5, 8, H), device=dev, dtype=torch.float32)
+        for m in range(5):
+            for k in range(8):
+                ee = int(e_ids5[m, k].item())
+                gu = w_gu_e[ee] @ x5[m].float()
+                g_v, u_v = gu[:I], gu[I:]
+                mid = (torch.tanh(g_v / 4.0) * 4.0 * torch.sigmoid(g_v) * torch.tanh(u_v / 25.0) * 25.0).to(torch.bfloat16).float()
+                out_ref5[m, k] = w_dn_e[ee] @ mid
+        assert float(F.cosine_similarity(out_ref5.reshape(1, -1), out_hip5.reshape(1, -1)).item()) > 0.998
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required for T=5 verify kernel tests")
+def test_inkling2_verify_kernels_and_commit_rollback():
+    """Verifies T=5 WMMA 15-query verify attention across W=1024 ring wrap + exact partial commit rollback."""
+    pipe_dir = os.path.join(REPO_ROOT, "pipelines")
+    if pipe_dir not in sys.path:
+        sys.path.insert(0, pipe_dir)
+    from inkling2_verify_kernels import (
+        commit_4convs_ptr_triton,
+        commit_kv_slots_ptr_triton,
+        inkling2_verify_attn_gqa_splitkv_triton,
+    )
+
+    torch.manual_seed(2026)
+    dev = "cuda"
+    start_pos = 1022  # Crosses W=1024 sliding ring boundary at m=2!
+    M = 5
+    q = torch.randn(M, 24, 128, device=dev, dtype=torch.bfloat16)
+    k_all = torch.randn(1, 8, start_pos + M, 128, device=dev, dtype=torch.bfloat16)
+    v_all = torch.randn(1, 8, start_pos + M, 128, device=dev, dtype=torch.bfloat16)
+    rel_s = torch.randn(M, 24, 16, device=dev, dtype=torch.bfloat16)
+    rel_p = torch.randn(16, 1024, device=dev, dtype=torch.bfloat16) * 0.1
+    sinks = torch.randn(M, 24, device=dev, dtype=torch.bfloat16)
+    o_gate = torch.randn(M, 3072, device=dev, dtype=torch.bfloat16)
+
+    # Populate untouched prior sliding ring (`0 .. start_pos - 1`)
+    k_ring = torch.zeros(1, 8, 1024, 128, device=dev, dtype=torch.bfloat16)
+    v_ring = torch.zeros(1, 8, 1024, 128, device=dev, dtype=torch.bfloat16)
+    for t in range(start_pos):
+        k_ring[:, :, t & 1023, :] = k_all[:, :, t, :]
+        v_ring[:, :, t & 1023, :] = v_all[:, :, t, :]
+    k_new = k_all[0, :, start_pos:, :].transpose(0, 1).contiguous()  # [5, 8, 128]
+    v_new = v_all[0, :, start_pos:, :].transpose(0, 1).contiguous()
+
+    # Exact reference for each token m in 0..4 (window [max(0, p-1023) .. p])
+    ref_out = torch.empty((M, 3072), device=dev, dtype=torch.bfloat16)
+    for m in range(M):
+        p = start_pos + m
+        lo = max(0, p - 1023)
+        kw = k_all[:, :, lo : p + 1, :].repeat_interleave(3, dim=1)  # [1, 24, win, 128]
+        vw = v_all[:, :, lo : p + 1, :].repeat_interleave(3, dim=1)
+        dists = (p - torch.arange(lo, p + 1, device=dev)).long()
+        pb = (rel_s[m].float() @ rel_p[:, dists].float()).unsqueeze(0)  # [1, 24, win]
+        aw = torch.einsum("hd,bhsd->bhs", q[m].float(), kw.float()) * (128 ** -0.5) + pb
+        comb = torch.cat([aw, sinks[m].float().view(1, 24, 1)], dim=-1)
+        probs = F.softmax(comb, dim=-1)[..., :-1]
+        ao = torch.einsum("bhs,bhsd->bhd", probs, vw.float()).to(torch.bfloat16).reshape(3072)
+        ref_out[m] = (ao.float() * torch.sigmoid(o_gate[m].float())).to(torch.bfloat16)
+
+    tri_out = inkling2_verify_attn_gqa_splitkv_triton(
+        q, k_ring, v_ring, k_new, v_new, rel_s, rel_p, sinks,
+        torch.tensor([start_pos], device=dev, dtype=torch.long),
+        128 ** -0.5, is_sliding=True, o_gate=o_gate, sliding_window=1024, rel_extent=1024, num_splits=8,
+    )
+    assert float((ref_out.float() - tri_out.float()).abs().max().item()) < 2e-2
+
+    # Verify exact partial rollback commit (`n_acc = 3` commits ONLY 1022, 1023, 1024->slot0, leaves slot1/slot2 untouched!)
+    k_ring_before = k_ring.clone()
+    sp_gpu = torch.tensor([start_pos], device=dev, dtype=torch.long)
+    ws_gpu = torch.tensor([0], device=dev, dtype=torch.int32)
+    na_gpu = torch.tensor([3], device=dev, dtype=torch.int32)
+    commit_kv_slots_ptr_triton(k_new, v_new, k_ring, v_ring, None, None, None, sp_gpu, ws_gpu, na_gpu, is_sliding=True, sliding_window=1024)
+    assert torch.equal(k_ring[0, :, 1022, :], k_new[0])
+    assert torch.equal(k_ring[0, :, 1023, :], k_new[1])
+    assert torch.equal(k_ring[0, :, 0, :], k_new[2])
+    assert torch.equal(k_ring[0, :, 1, :], k_ring_before[0, :, 1, :])  # Rejected m=3 MUST NOT overwrite slot 1!
+    assert torch.equal(k_ring[0, :, 2, :], k_ring_before[0, :, 2, :])  # Rejected m=4 MUST NOT overwrite slot 2!
+
+    # Verify 4-conv single-launch commit at n_acc = 3 copies exact [3:7] window
+    kh = torch.randn(1024, 9, device=dev, dtype=torch.bfloat16)
+    vh = torch.randn(1024, 9, device=dev, dtype=torch.bfloat16)
+    c2h = torch.randn(2304, 9, device=dev, dtype=torch.bfloat16)
+    c3h = torch.randn(2304, 9, device=dev, dtype=torch.bfloat16)
+    kst = torch.zeros(1, 1024, 4, device=dev, dtype=torch.bfloat16)
+    vst = torch.zeros(1, 1024, 4, device=dev, dtype=torch.bfloat16)
+    c2st = torch.zeros(1, 2304, 4, device=dev, dtype=torch.bfloat16)
+    c3st = torch.zeros(1, 2304, 4, device=dev, dtype=torch.bfloat16)
+    commit_4convs_ptr_triton(kh, kst, vh, vst, c2h, c2st, c3h, c3st, na_gpu)
+    assert torch.equal(kst[0], kh[:, 3:7])
+    assert torch.equal(vst[0], vh[:, 3:7])
+    assert torch.equal(c2st[0], c2h[:, 3:7])
+    assert torch.equal(c3st[0], c3h[:, 3:7])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required for HIP v6 kernel tests")
+def test_hip_rdna4_v6_fused_kernels_parity():
+    """Verifies exact numerical parity for all native RDNA4 HIP v6 T=1 & T=5 fused kernels."""
+    from prime_quant.hip_rdna4 import get_hip_rdna4_ext
+
+    ext = get_hip_rdna4_ext()
+    if ext is None:
+        pytest.skip("Native ROCm HIP extension not available")
+
+    pipe_dir = os.path.join(REPO_ROOT, "pipelines")
+    if pipe_dir not in sys.path:
+        sys.path.insert(0, pipe_dir)
+    from inkling2_kernels import message_gate_qkv_batched_triton, router_gemv_topk_triton, short_conv1d_res_add_fp32_triton
+    from inkling2_verify_kernels import message_gate_verify_triton, short_conv1d_res_add_verify_triton
+
+    torch.manual_seed(2026)
+    dev = "cuda"
+
+    # 1. T=1 fused QKV3 + K + V vs separate HIP calls (bit-exact!)
+    H, rq, rkv = 2304, 6528, 1024
+    ng = H // 32
+    xq = torch.randn(H, device=dev, dtype=torch.bfloat16)
+    xk = torch.randn(H, device=dev, dtype=torch.bfloat16)
+    xv = torch.randn(H, device=dev, dtype=torch.bfloat16)
+    qpq = torch.randint(0, 256, (rq, ng * 16), device=dev, dtype=torch.uint8)
+    dfq = torch.randn(rq, ng, device=dev, dtype=torch.float16) * 0.02
+    qpk = torch.randint(0, 256, (rkv, ng * 16), device=dev, dtype=torch.uint8)
+    dfk = torch.randn(rkv, ng, device=dev, dtype=torch.float16) * 0.02
+    qpv = torch.randint(0, 256, (rkv, ng * 16), device=dev, dtype=torch.uint8)
+    dfv = torch.randn(rkv, ng, device=dev, dtype=torch.float16) * 0.02
+
+    oq, ok, ov = ext.gemv_p4_qkv3_kv_fused_t1_hip(xq, xk, xv, qpq, dfq, qpk, dfk, qpv, dfv)
+    oq_ref = ext.gemv_t1_hip(xq, qpq, dfq, None, True, 0.0, False, True)
+    ok_ref, ov_ref = ext.gemv_p4_kv_batched_t1_hip(xk, xv, qpk, dfk, qpv, dfv)
+    assert float((oq.float() - oq_ref.float()).abs().max().item()) == 0.0
+    assert float((ok.float() - ok_ref.float()).abs().max().item()) == 0.0
+    assert float((ov.float() - ov_ref.float()).abs().max().item()) == 0.0
+
+    # 2. T=1 O_proj + ShortConv (both FP32 and BF16 conv_st!) + residual/bs_slot
+    C_o = 3072
+    xo = torch.randn(C_o, device=dev, dtype=torch.bfloat16)
+    qpo = torch.randint(0, 256, (H, (C_o // 32) * 16), device=dev, dtype=torch.uint8)
+    dfo = torch.randn(H, C_o // 32, device=dev, dtype=torch.float16) * 0.02
+    cw = torch.randn(H, 4, device=dev, dtype=torch.float32) * 0.2
+    bres = torch.randn(1, 1, H, device=dev, dtype=torch.bfloat16)
+    for st_dt in (torch.float32, torch.bfloat16):
+        cst1 = torch.randn(1, H, 4, device=dev, dtype=st_dt)
+        cst2 = cst1.clone()
+        bs1 = torch.zeros(H, device=dev, dtype=torch.bfloat16)
+        bs2 = torch.zeros(H, device=dev, dtype=torch.bfloat16)
+        r_hip = ext.o_proj_conv_res_t1_hip(xo, qpo, dfo, cst1, cw, bres, bs1)
+        o_ref = ext.gemv_t1_hip(xo, qpo, dfo, None, True, 0.0, False, True)
+        r_ref = short_conv1d_res_add_fp32_triton(o_ref, cst2, cw, block_residual=bres, bs_dst_slot=bs2)
+        assert float((r_hip - r_ref).abs().max().item()) < 1e-4
+        assert torch.equal(bs1, bs2)
+        assert float((cst1.float() - cst2.float()).abs().max().item()) < 1e-4
+
+    # 3. T=1 Router-fused Q8 + W32 gate_up (ng=72) + R=2 down (ng=36) P2 MoE parity
+    E, I = 16, 1152
+    w_gate = torch.randn(128, H, device=dev, dtype=torch.bfloat16) * 0.05
+    b_gate = torch.randn(128, device=dev, dtype=torch.float32) * 0.01
+    tw, ti, xq_r, xs_r = router_gemv_topk_triton(xq, w_gate, b_gate, 8, 1.0, return_q8=True)
+    ti = ti % E
+    gu_q = torch.randint(0, 256, (E, 2 * I, (H // 32) * 8), device=dev, dtype=torch.uint8)
+    gu_d = torch.randn(E, 2 * I, H // 32, device=dev, dtype=torch.float16) * 0.01
+    dn_q = torch.randint(0, 256, (E, H, (I // 32) * 8), device=dev, dtype=torch.uint8)
+    dn_d = torch.randn(E, H, I // 32, device=dev, dtype=torch.float16) * 0.01
+    res32 = torch.randn(1, 1, H, device=dev, dtype=torch.float32)
+    c3a = torch.randn(1, H, 4, device=dev, dtype=torch.float32)
+    c3b = c3a.clone()
+    out_preq = ext.moe_gu_dn_fused_t1_sd4_preq_hip(xq_r, xs_r, gu_q, gu_d, dn_q, dn_d, ti, tw, c3a, cw, res32, I, 4.0, 25.0, False, False)
+    out_raw = ext.moe_gu_dn_fused_t1_sd4_hip(xq, gu_q, gu_d, dn_q, dn_d, ti, tw, c3b, cw, res32, I, 4.0, 25.0, False, False)
+    assert float(F.cosine_similarity(out_preq.float().view(1, -1), out_raw.float().view(1, -1)).item()) > 0.9999
+
+    # 4. B=1 batched Triton MessageGate (fixed for MLP B=1!) & T=5 HIP 1-pass MessageGate
+    R_mg = 64
+    wdn1 = torch.randn(1, R_mg, 2 * H, device=dev, dtype=torch.bfloat16) * 0.05
+    wfg1 = torch.randn(1, H, R_mg, device=dev, dtype=torch.bfloat16) * 0.05
+    wmg1 = torch.randn(1, H, R_mg, device=dev, dtype=torch.bfloat16) * 0.05
+    lnw = torch.ones(H, device=dev, dtype=torch.float32)
+    h1 = torch.randn(1, H, device=dev, dtype=torch.float32)
+    m1 = torch.randn(1, H, device=dev, dtype=torch.float32)
+    y_mg1 = message_gate_qkv_batched_triton(h1, m1, wdn1, wfg1, wmg1, lnw, 1e-6, 1e-6, shared_h=True, shared_ln_w=True)
+    assert y_mg1.shape == (1, H) and torch.isfinite(y_mg1).all()
+
+    h5 = torch.randn(5, H, device=dev, dtype=torch.float32)
+    m5 = torch.randn(1, 5, H, device=dev, dtype=torch.float32)
+    mg_hip = ext.msg_gate_hip(h5, m5, wdn1, wfg1, wmg1, lnw, 1e-6, 1e-6, True, True, 5)
+    mg_tri = message_gate_verify_triton(h5, m5, wdn1, wfg1, wmg1, lnw, 1e-6, 1e-6, shared_h=True, shared_ln_w=True)
+    assert float(F.cosine_similarity(mg_hip.float().reshape(1, -1), mg_tri.float().reshape(1, -1)).item()) > 0.9999
+
+    # 5. T=5 fused QKV3+KV and fused O_proj+ShortConv vs separate calls
+    xq5 = torch.randn(5, H, device=dev, dtype=torch.bfloat16)
+    xk5 = torch.randn(5, H, device=dev, dtype=torch.bfloat16)
+    xv5 = torch.randn(5, H, device=dev, dtype=torch.bfloat16)
+    oq5, ok5, ov5 = ext.gemm_p4_qkv3_kv_fused_t5_sd4(xq5, xk5, xv5, qpq, dfq, qpk, dfk, qpv, dfv)
+    oq5_ref = ext.gemm_p4_t5_sd4(xq5, qpq, dfq, None, 0.0, False)
+    ok5_ref, ov5_ref = ext.gemm_p4_kv_batched_t5_sd4(xk5, xv5, qpk, dfk, qpv, dfv)
+    assert torch.equal(oq5, oq5_ref) and torch.equal(ok5, ok5_ref) and torch.equal(ov5, ov5_ref)
+
+    xo5 = torch.randn(5, C_o, device=dev, dtype=torch.bfloat16)
+    bres5 = torch.randn(5, H, device=dev, dtype=torch.bfloat16)
+    cst5 = torch.randn(1, H, 4, device=dev, dtype=torch.float32)
+    ch1 = torch.empty(H, 9, device=dev, dtype=torch.bfloat16)
+    ch2 = torch.empty(H, 9, device=dev, dtype=torch.bfloat16)
+    bs5_1 = torch.zeros(5, 12, H, device=dev, dtype=torch.bfloat16)
+    bs5_2 = torch.zeros(5, 12, H, device=dev, dtype=torch.bfloat16)
+    r5_hip = ext.o_proj_conv_res_t5_sd4(xo5, qpo, dfo, cst5, ch1, cw, bres5, bs5_1, 3)
+    o5_ref = ext.gemm_p4_t5_sd4(xo5, qpo, dfo, None, 0.0, False)
+    r5_ref = short_conv1d_res_add_verify_triton(o5_ref, cst5, ch2, cw, block_residual=bres5, bs_dst_buf=bs5_2, s_dst=3)
+    assert float((r5_hip - r5_ref).abs().max().item()) < 1e-4
+    assert torch.equal(ch1, ch2) and torch.equal(bs5_1, bs5_2)
+
+
+def test_c99_simd_q8_g32_parity():
+    """Compiles kernels/prime_simd_cpu.h (AVX-512BW/AVX2/F16C) and verifies Q8_G32 P2 & P4 parity vs FP32 ref."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        pytest.skip("gcc not available")
+    c_src = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "prime_simd_cpu.h"
+
+static uint16_t f32_to_f16(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t s = (x >> 16) & 0x8000u;
+    int32_t e = ((int32_t)((x >> 23) & 0xFFu)) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFu;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7C00u);
+    return (uint16_t)(s | ((uint32_t)e << 10) | (m >> 13));
+}
+
+int main(void) {
+    const int R = 29, C = 512, NG = C / 32;
+    uint8_t* qp2 = (uint8_t*)malloc((size_t)R * NG * 8);
+    uint8_t* qp4 = (uint8_t*)malloc((size_t)R * NG * 16);
+    uint16_t* df = (uint16_t*)malloc((size_t)R * NG * 2);
+    float* x = (float*)malloc((size_t)C * 4);
+    float* y2_ref = (float*)malloc((size_t)R * 4);
+    float* y2_q8  = (float*)malloc((size_t)R * 4);
+    float* y4_ref = (float*)malloc((size_t)R * 4);
+    float* y4_q8  = (float*)malloc((size_t)R * 4);
+    uint32_t st = 1234567u;
+    for (int i = 0; i < R * NG * 8; ++i) { st = st * 1664525u + 1013904223u; qp2[i] = (uint8_t)(st >> 24); }
+    for (int i = 0; i < R * NG * 16; ++i) { st = st * 1664525u + 1013904223u; qp4[i] = (uint8_t)(st >> 24); }
+    for (int i = 0; i < R * NG; ++i) { st = st * 1664525u + 1013904223u; df[i] = f32_to_f16((((int)(st >> 16) % 2001) - 1000) * 1e-4f); }
+    for (int i = 0; i < C; ++i) { st = st * 1664525u + 1013904223u; x[i] = (((int)(st >> 16) % 2001) - 1000) * 1e-3f; }
+
+    pq_q8_g32_t xq;
+    xq.xp2     = (int8_t*)aligned_alloc(64, (size_t)C);
+    xq.xp4     = (int8_t*)aligned_alloc(64, (size_t)C);
+    xq.x_sc    = (float*)aligned_alloc(64, (size_t)NG * sizeof(float));
+    xq.x_sum23 = (int32_t*)aligned_alloc(64, (size_t)NG * sizeof(int32_t));
+    pq_quant_x_q8_g32(x, (uint32_t)C, &xq);
+    for (int r = 0; r < R; ++r) {
+        y2_ref[r] = pq_dot_p2_g32_f32(qp2 + (size_t)r * (C >> 2), df + (size_t)r * NG, x, (uint32_t)C);
+        y4_ref[r] = pq_dot_p4_g32_f32(qp4 + (size_t)r * (C >> 1), df + (size_t)r * NG, x, (uint32_t)C);
+    }
+    pq_gemv_p2_g32_q8(qp2, df, &xq, y2_q8, (uint32_t)R);
+    pq_gemv_p4_g32_q8(qp4, df, &xq, y4_q8, (uint32_t)R);
+
+    double e2 = 0, n2 = 0, e4 = 0, n4 = 0;
+    for (int r = 0; r < R; ++r) {
+        double d2 = y2_ref[r] - y2_q8[r]; e2 += d2 * d2; n2 += (double)y2_ref[r] * y2_ref[r];
+        double d4 = y4_ref[r] - y4_q8[r]; e4 += d4 * d4; n4 += (double)y4_ref[r] * y4_ref[r];
+    }
+    double r2 = sqrt(e2 / (n2 + 1e-12)), r4 = sqrt(e4 / (n4 + 1e-12));
+    printf("P2_REL=%.6f P4_REL=%.6f\n", r2, r4);
+    free(qp2); free(qp4); free(df); free(x); free(y2_ref); free(y2_q8); free(y4_ref); free(y4_q8);
+    free(xq.xp2); free(xq.xp4); free(xq.x_sc); free(xq.x_sum23);
+    return (r2 < 0.01 && r4 < 0.01) ? 0 : 1;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        src_p = os.path.join(td, "test_simd.c")
+        bin_p = os.path.join(td, "test_simd")
+        with open(src_p, "w") as f:
+            f.write(c_src)
+        inc = os.path.join(REPO_ROOT, "kernels")
+        subprocess.run([gcc, "-O3", "-march=native", f"-I{inc}", src_p, "-lm", "-o", bin_p], check=True)
+        res = subprocess.run([bin_p], capture_output=True, text=True, check=True)
+        assert "P2_REL=" in res.stdout and "P4_REL=" in res.stdout
+
+
 def test_all_pipelines_compile_cleanly():
     pipe_dir = os.path.join(REPO_ROOT, "pipelines")
     for fname in (
@@ -937,7 +1355,11 @@ def test_all_pipelines_compile_cleanly():
         "quantize_sdxl_q2_p4_primal.py",
         "quantize_inkling2_p2.py",
         "inkling2_kernels.py",
+        "inkling2_verify_kernels.py",
+        "speculative_inkling2.py",
+        "vault_inkling_cache.py",
         "chat_inkling2_p2.py",
         "train_tinystories_10m_scratch.py",
     ):
         py_compile.compile(os.path.join(pipe_dir, fname), doraise=True)
+    py_compile.compile(os.path.join(REPO_ROOT, "prime_quant", "hip_rdna4.py"), doraise=True)

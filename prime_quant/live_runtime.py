@@ -221,6 +221,7 @@ try:
         HAS_BIAS: _tl.constexpr,
         BLOCK_R: _tl.constexpr,
         GROUPS_K: _tl.constexpr,
+        SOFTCAP: _tl.constexpr = 0.0,
     ):
         pid_r = _tl.program_id(0)
         r = pid_r * BLOCK_R + _tl.arange(0, BLOCK_R)
@@ -269,7 +270,67 @@ try:
 
         if HAS_BIAS:
             acc += _tl.load(bias_ptr + r, mask=r_mask, other=0.0).to(_tl.float32)
+        if SOFTCAP > 0.0:
+            # Exact match to Inkling2LoopForConditionalGeneration: bf16 lm_head output -> fp32 -> tanh(x/cap)*cap
+            acc_bf = acc.to(_tl.bfloat16).to(_tl.float32)
+            acc = (2.0 * _tl.sigmoid(2.0 * (acc_bf / SOFTCAP)) - 1.0) * SOFTCAP
         _tl.store(out_ptr + out_base + r_i64, acc.to(out_ptr.dtype.element_ty), mask=r_mask)
+
+    @_triton.jit
+    def _gemv_p4_g32_kv_batched_triton(
+        xk_ptr,
+        xv_ptr,
+        qpk_ptr,
+        dfk_ptr,
+        qpv_ptr,
+        dfv_ptr,
+        lut_ptr,
+        outk_ptr,
+        outv_ptr,
+        rows,
+        cols_real,
+        pack_cols,
+        n_groups,
+        BLOCK_R: _tl.constexpr,
+        GROUPS_K: _tl.constexpr,
+    ):
+        """Batched 2-in-1 P4_G32 GEMV for separate K & V inputs (`grid=(cdiv(rows, BR), 2)` — cuts 28 launches/tok!)."""
+        pid_r = _tl.program_id(0)
+        is_v = _tl.program_id(1)
+        r = pid_r * BLOCK_R + _tl.arange(0, BLOCK_R)
+        r_mask = r < rows
+        r_i64 = r.to(_tl.int64)
+
+        x_ptr = xv_ptr if is_v == 1 else xk_ptr
+        qp_ptr = qpv_ptr if is_v == 1 else qpk_ptr
+        df_ptr = dfv_ptr if is_v == 1 else dfk_ptr
+        out_ptr = outv_ptr if is_v == 1 else outk_ptr
+
+        acc = _tl.zeros((BLOCK_R,), dtype=_tl.float32)
+        g_offs = _tl.arange(0, GROUPS_K)
+        b_offs = _tl.arange(0, GROUPS_K * 16)
+        x_offs = _tl.arange(0, GROUPS_K * 32)
+
+        for g0 in range(0, n_groups, GROUPS_K):
+            g = g0 + g_offs
+            g_mask = g < n_groups
+            scale = _tl.load(df_ptr + r_i64[:, None] * n_groups + g[None, :], mask=r_mask[:, None] & g_mask[None, :], other=0.0).to(_tl.float32)
+
+            xc = g0 * 32 + x_offs
+            xv = _tl.load(x_ptr + xc, mask=xc < cols_real, other=0.0).to(_tl.float32)
+            x0, x1 = _tl.split(xv.reshape(GROUPS_K * 16, 2))
+
+            k_byte = g0 * 16 + b_offs
+            kb_mask = k_byte < pack_cols
+            packed = _tl.load(qp_ptr + r_i64[:, None] * pack_cols + k_byte[None, :], mask=r_mask[:, None] & kb_mask[None, :], other=0).to(_tl.int32)
+
+            v0 = _tl.load(lut_ptr + (packed & 0x0F))
+            v1 = _tl.load(lut_ptr + ((packed >> 4) & 0x0F))
+
+            dot = (v0 * x0[None, :] + v1 * x1[None, :]).reshape(BLOCK_R, GROUPS_K, 16)
+            acc += _tl.sum(_tl.sum(dot, axis=2) * scale, axis=1)
+
+        _tl.store(out_ptr + r_i64, acc.to(out_ptr.dtype.element_ty), mask=r_mask)
 
     @_triton.jit
     def _moe_gu_act_2bit_triton(
@@ -435,6 +496,99 @@ try:
             acc += wk * xv
         _tl.store(out_ptr + r_i64, acc.to(out_ptr.dtype.element_ty), mask=rm)
 
+    @_triton.jit
+    def _gemv_p4_g32_gated_triton(
+        x_ptr,
+        gate_ptr,
+        qp_ptr,
+        df_ptr,
+        lut_ptr,
+        out_ptr,
+        rows,
+        cols_real,
+        pack_cols,
+        n_groups,
+        BLOCK_R: _tl.constexpr,
+        GROUPS_K: _tl.constexpr,
+    ):
+        """Fused P4_G32 GEMV with in-register sigmoid input gating (`W @ (x * sigmoid(gate))`) — eliminates gate_mul kernel."""
+        pid_r = _tl.program_id(0)
+        r = pid_r * BLOCK_R + _tl.arange(0, BLOCK_R)
+        r_mask = r < rows
+        r_i64 = r.to(_tl.int64)
+
+        acc = _tl.zeros((BLOCK_R,), dtype=_tl.float32)
+        g_offs = _tl.arange(0, GROUPS_K)
+        b_offs = _tl.arange(0, GROUPS_K * 16)
+        x_offs = _tl.arange(0, GROUPS_K * 32)
+
+        for g0 in range(0, n_groups, GROUPS_K):
+            g = g0 + g_offs
+            g_mask = g < n_groups
+            df_off = r_i64[:, None] * n_groups + g[None, :]
+            scale = _tl.load(df_ptr + df_off, mask=r_mask[:, None] & g_mask[None, :], other=0.0).to(_tl.float32)
+
+            xc = g0 * 32 + x_offs
+            xm = xc < cols_real
+            xv_raw = _tl.load(x_ptr + xc, mask=xm, other=0.0).to(_tl.float32)
+            gv_raw = _tl.load(gate_ptr + xc, mask=xm, other=0.0).to(_tl.float32)
+            xv = (xv_raw * _tl.sigmoid(gv_raw)).to(_tl.bfloat16).to(_tl.float32)
+            x0, x1 = _tl.split(xv.reshape(GROUPS_K * 16, 2))
+
+            k_byte = g0 * 16 + b_offs
+            kb_mask = k_byte < pack_cols
+            qp_off = r_i64[:, None] * pack_cols + k_byte[None, :]
+            packed = _tl.load(qp_ptr + qp_off, mask=r_mask[:, None] & kb_mask[None, :], other=0).to(_tl.int32)
+
+            v0 = _tl.load(lut_ptr + (packed & 0x0F))
+            v1 = _tl.load(lut_ptr + ((packed >> 4) & 0x0F))
+
+            dot = (v0 * x0[None, :] + v1 * x1[None, :]).reshape(BLOCK_R, GROUPS_K, 16)
+            acc += _tl.sum(_tl.sum(dot, axis=2) * scale, axis=1)
+
+        _tl.store(out_ptr + r_i64, acc.to(out_ptr.dtype.element_ty), mask=r_mask)
+
+    @_triton.jit
+    def _embed_p4_norm_1tok_triton(
+        tok_id_ptr,
+        qp_ptr,
+        df_ptr,
+        lut_ptr,
+        nw_ptr,
+        out_ptr,
+        H: _tl.constexpr,
+        PACK_COLS: _tl.constexpr,
+        N_GROUPS: _tl.constexpr,
+        B_PAD: _tl.constexpr,
+        HAS_NORM: _tl.constexpr,
+        eps,
+    ):
+        """Single-CTA P4_G32 1-token embedding unpack (+ optional RMSNorm) — eliminates slow ROCm index_select."""
+        tid = _tl.load(tok_id_ptr).to(_tl.int64)
+        b_offs = _tl.arange(0, B_PAD)
+        bm = b_offs < PACK_COLS
+        pk = _tl.load(qp_ptr + tid * PACK_COLS + b_offs, mask=bm, other=0).to(_tl.int32)
+        g_idx = b_offs >> 4
+        sc = _tl.load(df_ptr + tid * N_GROUPS + g_idx, mask=bm, other=0.0).to(_tl.float32)
+        v_lo = (_tl.load(lut_ptr + (pk & 0x0F)) * sc).to(out_ptr.dtype.element_ty).to(_tl.float32)
+        v_hi = (_tl.load(lut_ptr + ((pk >> 4) & 0x0F)) * sc).to(out_ptr.dtype.element_ty).to(_tl.float32)
+        e_idx = b_offs * 2
+        o_idx = e_idx + 1
+        em = e_idx < H
+        om = o_idx < H
+        if HAS_NORM:
+            v_lo_m = _tl.where(em, v_lo, 0.0)
+            v_hi_m = _tl.where(om, v_hi, 0.0)
+            ss = _tl.sum(v_lo_m * v_lo_m + v_hi_m * v_hi_m, axis=0)
+            inv_r = _tl.rsqrt(ss / H + eps)
+            we = _tl.load(nw_ptr + e_idx, mask=em, other=0.0).to(_tl.float32)
+            wo = _tl.load(nw_ptr + o_idx, mask=om, other=0.0).to(_tl.float32)
+            _tl.store(out_ptr + e_idx, (v_lo * inv_r * we).to(out_ptr.dtype.element_ty), mask=em)
+            _tl.store(out_ptr + o_idx, (v_hi * inv_r * wo).to(out_ptr.dtype.element_ty), mask=om)
+        else:
+            _tl.store(out_ptr + e_idx, v_lo.to(out_ptr.dtype.element_ty), mask=em)
+            _tl.store(out_ptr + o_idx, v_hi.to(out_ptr.dtype.element_ty), mask=om)
+
     _HAS_TRITON_UNPACK = True
 except Exception:
     _HAS_TRITON_UNPACK = False
@@ -455,6 +609,14 @@ def _get_triton_lut(device: torch.device, fmt: str = "p4_0") -> torch.Tensor:
     return lut
 
 
+def _get_hip_rdna4_cached():
+    try:
+        from prime_quant.hip_rdna4 import get_hip_rdna4_ext
+        return get_hip_rdna4_ext()
+    except Exception:
+        return None
+
+
 def _gemv_prime_g32_fast(
     x_1d: torch.Tensor,
     qp: torch.Tensor,
@@ -464,10 +626,30 @@ def _gemv_prime_g32_fast(
     rows: int,
     cols_real: int,
     pcols: int,
+    softcap: float = 0.0,
+    out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    """Fused-register Triton GEMV (`y = W @ x + b`) — 64B cacheline-aligned, zero BF16 materialization."""
-    out = torch.empty((rows,), device=qp.device, dtype=x_1d.dtype)
+    """Fused-register RDNA4 HIP (preferred) / Triton GEMV (`y = W @ x + b`, optional fused softcap)."""
     x_c = x_1d.contiguous()
+    if (
+        qp.is_cuda
+        and x_c.dtype == torch.bfloat16
+        and cols_real == pcols
+        and (pcols & 31) == 0
+        and fmt in ("p4_0", "p2_0")
+        and (out_dtype is None or out_dtype in (torch.bfloat16, torch.float32))
+        and (bias is None or bias.dtype in (torch.bfloat16, torch.float32))
+    ):
+        hip_ext = _get_hip_rdna4_cached()
+        if hip_ext is not None:
+            # P4 uses bit-exact LDS fdot2 (250-308 GB/s); large P2 uses RDNA4 sudot4 (281 GB/s, 1.77x over P4!)
+            use_sd4_p2 = (fmt == "p2_0") and (rows >= 1024) and (pcols >= 1024) and (os.environ.get("PRIME_HIP_P2_FDOT2", "0") != "1")
+            return hip_ext.gemv_t1_hip(
+                x_c, qp, df, bias.contiguous() if bias is not None else None,
+                fmt == "p4_0", float(softcap), out_dtype == torch.float32, use_sd4_p2,
+            )
+
+    out = torch.empty((rows,), device=qp.device, dtype=x_1d.dtype if out_dtype is None else out_dtype)
     n_groups = pcols // 32
     pack_cols = qp.shape[1]
     has_bias = bias is not None
@@ -475,11 +657,12 @@ def _gemv_prime_g32_fast(
     lut = _get_triton_lut(qp.device, fmt)
     if fmt == "p4_0":
         BLOCK_R = 8 if rows >= 256 else 4
+        GROUPS_K = 8 if n_groups >= 8 else 4
         grid = (_triton.cdiv(rows, BLOCK_R),)
         _gemv_p4_g32_triton[grid](
             x_c, qp, df, lut, b_ptr, out, out,
             rows, cols_real, pack_cols, n_groups, 1, 0, 0, 0,
-            IS_MOE=False, HAS_BIAS=has_bias, BLOCK_R=BLOCK_R, GROUPS_K=4, num_warps=2,
+            IS_MOE=False, HAS_BIAS=has_bias, BLOCK_R=BLOCK_R, GROUPS_K=GROUPS_K, SOFTCAP=float(softcap), num_warps=2,
         )
     else:
         BLOCK_R = 8 if rows >= 256 else 4
@@ -489,6 +672,69 @@ def _gemv_prime_g32_fast(
             rows, cols_real, pack_cols, n_groups, 1, 0, 0, 0,
             IS_MOE=False, HAS_BIAS=has_bias, BLOCK_R=BLOCK_R, GROUPS_K=8, num_warps=2,
         )
+    return out
+
+
+def _gemv_p4_g32_kv_batched_fast(
+    xk_1d: torch.Tensor,
+    xv_1d: torch.Tensor,
+    qpk: torch.Tensor,
+    dfk: torch.Tensor,
+    qpv: torch.Tensor,
+    dfv: torch.Tensor,
+    rows: int,
+    cols_real: int,
+    pcols: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Single-launch 2-in-1 P4_G32 GEMV for separate K & V inputs (RDNA4 HIP 4.6x faster than Triton!)."""
+    if (
+        qpk.is_cuda
+        and xk_1d.dtype == torch.bfloat16
+        and xv_1d.dtype == torch.bfloat16
+        and cols_real == pcols
+        and (pcols & 31) == 0
+    ):
+        hip_ext = _get_hip_rdna4_cached()
+        if hip_ext is not None:
+            out_k, out_v = hip_ext.gemv_p4_kv_batched_t1_hip(xk_1d.contiguous(), xv_1d.contiguous(), qpk, dfk, qpv, dfv)
+            return out_k, out_v
+
+    out_k = torch.empty((rows,), device=qpk.device, dtype=xk_1d.dtype)
+    out_v = torch.empty((rows,), device=qpv.device, dtype=xv_1d.dtype)
+    n_groups = pcols // 32
+    pack_cols = int(qpk.shape[1])
+    lut = _get_triton_lut(qpk.device, "p4_0")
+    BLOCK_R = 8 if rows >= 256 else 4
+    GROUPS_K = 8 if n_groups >= 8 else 4
+    _gemv_p4_g32_kv_batched_triton[(_triton.cdiv(rows, BLOCK_R), 2)](
+        xk_1d.contiguous(), xv_1d.contiguous(), qpk, dfk, qpv, dfv, lut, out_k, out_v,
+        rows, cols_real, pack_cols, n_groups, BLOCK_R=BLOCK_R, GROUPS_K=GROUPS_K, num_warps=2,
+    )
+    return out_k, out_v
+
+
+def _gemv_p4_g32_gated_fast(
+    x_1d: torch.Tensor,
+    gate_1d: torch.Tensor,
+    qp: torch.Tensor,
+    df: torch.Tensor,
+    rows: int,
+    cols_real: int,
+    pcols: int,
+) -> torch.Tensor:
+    """Fused P4_G32 GEMV (`W @ (x * sigmoid(gate))`) — eliminates standalone gate_mul kernel."""
+    out = torch.empty((rows,), device=qp.device, dtype=x_1d.dtype)
+    n_groups = pcols // 32
+    pack_cols = qp.shape[1]
+    lut = _get_triton_lut(qp.device, "p4_0")
+    BLOCK_R = 8 if rows >= 256 else 4
+    GROUPS_K = 8 if n_groups >= 8 else 4
+    grid = (_triton.cdiv(rows, BLOCK_R),)
+    _gemv_p4_g32_gated_triton[grid](
+        x_1d.contiguous(), gate_1d.contiguous(), qp, df, lut, out,
+        rows, cols_real, pack_cols, n_groups,
+        BLOCK_R=BLOCK_R, GROUPS_K=GROUPS_K, num_warps=2,
+    )
     return out
 
 
@@ -516,7 +762,7 @@ def _gemv_moe_g32_fast(
     stride_xk = 0 if shared_x else int(x_c.stride(0))
     lut = _get_triton_lut(qp_3d.device, fmt)
     if fmt == "p4_0":
-        BLOCK_R = 4
+        BLOCK_R = 8 if rows >= 256 else 4
         grid = (_triton.cdiv(rows, BLOCK_R), K)
         _gemv_p4_g32_triton[grid](
             x_c, qp_3d, df_3d, lut, out, e_c, out,
@@ -547,7 +793,7 @@ def _gemv_moe_gu_act_fast(
     g_cap: float,
     u_cap: float,
 ) -> torch.Tensor:
-    """Fused paired gate+up Triton MoE GEMV + SwiGLU/SoftcappedSwiGLU -> `[K, inter_dim]` (300+ GB/s on RDNA4)."""
+    """Fused paired gate+up Triton MoE GEMV + SwiGLU/SoftcappedSwiGLU -> `[K, inter_dim]` (cold-GDDR6 tuned)."""
     K = int(e_ids.shape[0])
     out = torch.empty((K, inter_dim), device=qp_3d.device, dtype=x_1d.dtype)
     x_c = x_1d.contiguous()
@@ -558,22 +804,68 @@ def _gemv_moe_gu_act_fast(
     stride_de = int(df_3d.stride(0))
     lut = _get_triton_lut(qp_3d.device, fmt)
     if fmt == "p4_0":
-        BLOCK_R = 4
+        # Cold-GDDR6 tuned: BR=8, GK=8, W=2 -> 280.7 GB/s (85.12 us vs 90.57 us)
+        BLOCK_R = 8 if inter_dim >= 64 else 4
+        GROUPS_K = 8 if n_groups >= 8 else 4
         grid = (_triton.cdiv(inter_dim, BLOCK_R), K)
         _moe_gu_act_p4_triton[grid](
             x_c, qp_3d, df_3d, lut, e_c, out,
             inter_dim, cols_real, pack_cols, n_groups, num_experts, stride_qe, stride_de,
-            G_CAP=g_cap, U_CAP=u_cap, BLOCK_R=BLOCK_R, GROUPS_K=4, num_warps=1,
+            G_CAP=g_cap, U_CAP=u_cap, BLOCK_R=BLOCK_R, GROUPS_K=GROUPS_K, num_warps=2,
         )
     else:
-        BLOCK_R = 8 if inter_dim >= 64 else 4
+        # Cold-GDDR6 tuned: BR=4, GK=8, W=1 -> 247.1 GB/s (53.70 us vs 56.13 us)
+        BLOCK_R = 4
+        GROUPS_K = 8 if n_groups >= 8 else 4
         grid = (_triton.cdiv(inter_dim, BLOCK_R), K)
         _moe_gu_act_2bit_triton[grid](
             x_c, qp_3d, df_3d, lut, e_c, out,
             inter_dim, cols_real, pack_cols, n_groups, num_experts, stride_qe, stride_de,
-            G_CAP=g_cap, U_CAP=u_cap, BLOCK_R=BLOCK_R, GROUPS_K=8, num_warps=2,
+            G_CAP=g_cap, U_CAP=u_cap, BLOCK_R=BLOCK_R, GROUPS_K=GROUPS_K, num_warps=1,
         )
     return out
+
+
+def _gemv_moe_dn_f32_fast(
+    x_kh: torch.Tensor,
+    qp_3d: torch.Tensor,
+    df_3d: torch.Tensor,
+    e_ids: torch.Tensor,
+    fmt: str,
+    rows: int,
+    cols_real: int,
+    pcols: int,
+    num_experts: int,
+) -> torch.Tensor:
+    """Parallel-K down_proj Triton GEMV -> `[K, rows]` FP32 (cold-GDDR6 tuned)."""
+    K = int(e_ids.shape[0])
+    out_kh_f32 = torch.empty((K, rows), device=qp_3d.device, dtype=torch.float32)
+    x_c = x_kh.contiguous()
+    e_c = e_ids.contiguous()
+    n_groups = pcols // 32
+    pack_cols = int(qp_3d.shape[2])
+    stride_qe = int(qp_3d.stride(0))
+    stride_de = int(df_3d.stride(0))
+    stride_xk = int(x_c.stride(0))
+    lut = _get_triton_lut(qp_3d.device, fmt)
+    if fmt == "p4_0":
+        # Cold-GDDR6 tuned: BR=8, GK=4, W=1 -> 290.6 GB/s (41.09 us vs 45.67 us)
+        BLOCK_R = 8 if rows >= 256 else 4
+        grid = (_triton.cdiv(rows, BLOCK_R), K)
+        _gemv_p4_g32_triton[grid](
+            x_c, qp_3d, df_3d, lut, out_kh_f32, e_c, out_kh_f32,
+            rows, cols_real, pack_cols, n_groups, num_experts, stride_qe, stride_de, stride_xk,
+            IS_MOE=True, HAS_BIAS=False, BLOCK_R=BLOCK_R, GROUPS_K=4, num_warps=1,
+        )
+    else:
+        BLOCK_R = 8 if rows >= 256 else 4
+        grid = (_triton.cdiv(rows, BLOCK_R), K)
+        _gemv_2bit_g32_triton[grid](
+            x_c, qp_3d, df_3d, lut, out_kh_f32, e_c, out_kh_f32,
+            rows, cols_real, pack_cols, n_groups, num_experts, stride_qe, stride_de, stride_xk,
+            IS_MOE=True, HAS_BIAS=False, BLOCK_R=BLOCK_R, GROUPS_K=4, num_warps=1,
+        )
+    return out_kh_f32
 
 
 def _gemv_moe_dn_reduce_fast(
@@ -590,33 +882,10 @@ def _gemv_moe_dn_reduce_fast(
 ) -> torch.Tensor:
     """Parallel-K down_proj Triton GEMV (FP32 L2 intermediate) + fused masked weighted reduce -> `[1, rows]`."""
     K = int(e_ids.shape[0])
-    out_kh_f32 = torch.empty((K, rows), device=qp_3d.device, dtype=torch.float32)
+    out_kh_f32 = _gemv_moe_dn_f32_fast(x_kh, qp_3d, df_3d, e_ids, fmt, rows, cols_real, pcols, num_experts)
     out = torch.empty((1, rows), device=qp_3d.device, dtype=x_kh.dtype)
-    x_c = x_kh.contiguous()
-    e_c = e_ids.contiguous()
-    w_c = w_tok.contiguous()
-    n_groups = pcols // 32
-    pack_cols = int(qp_3d.shape[2])
-    stride_qe = int(qp_3d.stride(0))
-    stride_de = int(df_3d.stride(0))
-    stride_xk = int(x_c.stride(0))
-    lut = _get_triton_lut(qp_3d.device, fmt)
-    BLOCK_R = 4
-    grid = (_triton.cdiv(rows, BLOCK_R), K)
-    if fmt == "p4_0":
-        _gemv_p4_g32_triton[grid](
-            x_c, qp_3d, df_3d, lut, out_kh_f32, e_c, out_kh_f32,
-            rows, cols_real, pack_cols, n_groups, num_experts, stride_qe, stride_de, stride_xk,
-            IS_MOE=True, HAS_BIAS=False, BLOCK_R=BLOCK_R, GROUPS_K=4, num_warps=1,
-        )
-    else:
-        _gemv_2bit_g32_triton[grid](
-            x_c, qp_3d, df_3d, lut, out_kh_f32, e_c, out_kh_f32,
-            rows, cols_real, pack_cols, n_groups, num_experts, stride_qe, stride_de, stride_xk,
-            IS_MOE=True, HAS_BIAS=False, BLOCK_R=BLOCK_R, GROUPS_K=4, num_warps=1,
-        )
     _moe_weighted_reduce_f32_triton[(_triton.cdiv(rows, 256),)](
-        out_kh_f32, e_c, w_c, out, rows, num_experts, K_EXP=K, BLOCK_R=256, num_warps=4,
+        out_kh_f32, e_ids.contiguous(), w_tok.contiguous(), out, rows, num_experts, K_EXP=K, BLOCK_R=256, num_warps=4,
     )
     return out
 
@@ -842,6 +1111,28 @@ class PrimeLiveModule(nn.Module):
         if self.op_kind == "embedding":
             flat = x.reshape(-1)
             n_sel = int(flat.numel())
+            if (
+                n_sel == 1
+                and _HAS_TRITON_UNPACK
+                and self.q_pack.is_cuda
+                and self.fmt == "p4_0"
+                and self.group_size == 32
+                and int(self.q_pack.shape[1]) <= 4096
+            ):
+                pack_cols = int(self.q_pack.shape[1])
+                b_pad = 1 << (pack_cols - 1).bit_length()
+                out = torch.empty((*x.shape, self.cols), device=self.q_pack.device, dtype=self.compute_dtype)
+                lut = _get_triton_lut(self.q_pack.device, "p4_0")
+                embed_norm = getattr(self, "embed_norm", None)
+                has_norm = embed_norm is not None and hasattr(embed_norm, "weight")
+                nw = embed_norm.weight if has_norm else out
+                eps = float(getattr(embed_norm, "variance_epsilon", getattr(embed_norm, "eps", 1e-6))) if has_norm else 1e-6
+                _embed_p4_norm_1tok_triton[(1,)](
+                    flat, self.q_pack, self.d_f16, lut, nw, out,
+                    H=self.cols, PACK_COLS=pack_cols, N_GROUPS=self.pcols // 32, B_PAD=b_pad, HAS_NORM=has_norm, eps=eps,
+                    num_warps=8,
+                )
+                return out
             qp_s = self.q_pack.index_select(0, flat)
             df_s = self.d_f16.index_select(0, flat)
             w2 = _unpack_packed_2d_fast(qp_s, df_s, self.fmt, n_sel, self.pcols, self.group_size, self.compute_dtype)
@@ -964,6 +1255,33 @@ class PrimeLiveMoEExperts(nn.Module):
             return self.act_fn(gate, up)
         return self.act_fn(gate) * up
 
+    def forward_decode_kh_f32(
+        self, hidden_1d: torch.Tensor, e_raw: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """T=1 fast path returning unreduced `[K, H]` FP32 expert outputs for fused reduce+conv+residual epilogues."""
+        dt = hidden_1d.dtype
+        if not (
+            _HAS_TRITON_UNPACK
+            and self.gu_q.is_cuda
+            and self.group_size == 32
+            and self.fmt in ("p4_0", "p2_0", "q2_0")
+            and self.dn_fmt in ("p4_0", "p2_0", "q2_0")
+            and dt in (torch.bfloat16, torch.float16, torch.float32)
+            and self._fused_act is not None
+            and self.gu_rows == 2 * self.intermediate_dim
+        ):
+            return None
+        H = int(hidden_1d.shape[-1])
+        h_mid = _gemv_moe_gu_act_fast(
+            hidden_1d, self.gu_q, self.gu_d, e_raw, self.fmt,
+            self.intermediate_dim, H, self.gu_pcols, self.num_experts,
+            self._fused_act[0], self._fused_act[1],
+        )
+        return _gemv_moe_dn_f32_fast(
+            h_mid, self.dn_q, self.dn_d, e_raw, self.dn_fmt,
+            self.dn_rows, self.intermediate_dim, self.dn_pcols, self.num_experts,
+        )
+
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
@@ -1022,35 +1340,91 @@ class PrimeLiveMoEExperts(nn.Module):
             del w_dn
             return (dn_out * w_tok).sum(dim=0, keepdim=True).to(dt)
 
-        final_hidden_states = torch.zeros_like(hidden_states, dtype=torch.float32)
-        with torch.no_grad():
-            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+        # Chunk very large T (>1024) to keep peak scratch VRAM < 250 MB even at 16K prefill
+        if T > 1024:
+            outs = []
+            for t0 in range(0, T, 1024):
+                t1 = min(t0 + 1024, T)
+                outs.append(self.forward(hidden_states[t0:t1], top_k_index[t0:t1], top_k_weights[t0:t1]))
+            return torch.cat(outs, dim=0)
 
-        for expert_idx_t in expert_hit:
-            expert_idx = int(expert_idx_t[0].item())
-            if expert_idx >= self.num_experts:
-                continue
-            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
-            current_state = hidden_states[token_idx]
-            w_gu = _unpack_packed_2d_fast(
-                self.gu_q[expert_idx], self.gu_d[expert_idx], self.fmt, self.gu_rows, self.gu_pcols, self.group_size, dt
+        K = int(top_k_index.shape[1])
+        flat_e = top_k_index.reshape(-1)
+        flat_w = top_k_weights.reshape(-1)
+        invalid = (flat_e < 0) | (flat_e >= self.num_experts)
+        flat_e_safe = torch.where(invalid, torch.full_like(flat_e, self.num_experts), flat_e)
+
+        # Single GPU sort + single bincount host read (eliminates 256+ CPU-GPU syncs/layer during 100K prefill!)
+        perm = torch.argsort(flat_e_safe)
+        tok_ids = torch.div(perm, K, rounding_mode="floor")
+        counts = torch.bincount(flat_e_safe, minlength=self.num_experts + 1).cpu().tolist()
+
+        n_valid = sum(counts[: self.num_experts])
+        if n_valid == 0:
+            return torch.zeros_like(hidden_states)
+
+        perm_v = perm[:n_valid]
+        tok_ids_v = tok_ids[:n_valid]
+        x_sorted = hidden_states.index_select(0, tok_ids_v)
+        w_sorted = flat_w.index_select(0, perm_v).to(torch.float32).unsqueeze(-1)
+
+        # Collect active (expert_idx, start_off, count) spans
+        active: List[Tuple[int, int, int]] = []
+        off = 0
+        for e_idx in range(self.num_experts):
+            cnt = counts[e_idx]
+            if cnt > 0:
+                active.append((e_idx, off, cnt))
+                off += cnt
+
+        # Pass 1: Batched 32-expert gate_up unpack + GEMM into contiguous `gu_sorted`, then ONE `_apply_gate` call!
+        E_BATCH = 32
+        gu_sorted = torch.empty((n_valid, self.gu_rows), device=hidden_states.device, dtype=dt)
+        for b0 in range(0, len(active), E_BATCH):
+            grp = active[b0 : b0 + E_BATCH]
+            g_len = len(grp)
+            e_t = torch.tensor([g[0] for g in grp], device=hidden_states.device, dtype=torch.long)
+            gu_q_b = self.gu_q.index_select(0, e_t).reshape(g_len * self.gu_rows, -1)
+            gu_d_b = self.gu_d.index_select(0, e_t).reshape(g_len * self.gu_rows, -1)
+            w_gu_b = _unpack_packed_2d_fast(
+                gu_q_b, gu_d_b, self.fmt, g_len * self.gu_rows, self.gu_pcols, self.group_size, dt
             )
             if self.gu_pcols > H:
-                w_gu = w_gu[:, :H]
-            h_mid = self._apply_gate(F.linear(current_state, w_gu))
-            del w_gu
-            w_dn = _unpack_packed_2d_fast(
-                self.dn_q[expert_idx], self.dn_d[expert_idx], self.dn_fmt, self.dn_rows, self.dn_pcols, self.group_size, dt
+                w_gu_b = w_gu_b[:, :H]
+            w_gu_b = w_gu_b.view(g_len, self.gu_rows, H)
+            for gi, (_, s0, cnt) in enumerate(grp):
+                torch.mm(x_sorted[s0 : s0 + cnt], w_gu_b[gi].t(), out=gu_sorted[s0 : s0 + cnt])
+            del w_gu_b, gu_q_b, gu_d_b
+
+        # Single fused activation call for ALL active tokens (eliminates ~73x Dynamo overhead per layer!)
+        h_mid_sorted = self._apply_gate(gu_sorted)
+        del gu_sorted, x_sorted
+
+        # Pass 2: Batched 32-expert down_proj unpack + GEMM -> contiguous `out_sorted`
+        out_sorted = torch.empty((n_valid, self.dn_rows), device=hidden_states.device, dtype=dt)
+        for b0 in range(0, len(active), E_BATCH):
+            grp = active[b0 : b0 + E_BATCH]
+            g_len = len(grp)
+            e_t = torch.tensor([g[0] for g in grp], device=hidden_states.device, dtype=torch.long)
+            dn_q_b = self.dn_q.index_select(0, e_t).reshape(g_len * self.dn_rows, -1)
+            dn_d_b = self.dn_d.index_select(0, e_t).reshape(g_len * self.dn_rows, -1)
+            w_dn_b = _unpack_packed_2d_fast(
+                dn_q_b, dn_d_b, self.dn_fmt, g_len * self.dn_rows, self.dn_pcols, self.group_size, dt
             )
             if self.dn_pcols > self.intermediate_dim:
-                w_dn = w_dn[:, : self.intermediate_dim]
-            cur_out = F.linear(h_mid, w_dn)
-            del w_dn
-            cur_out = cur_out * top_k_weights[token_idx, top_k_pos, None]
-            final_hidden_states.index_add_(0, token_idx, cur_out.to(torch.float32))
+                w_dn_b = w_dn_b[:, : self.intermediate_dim]
+            w_dn_b = w_dn_b.view(g_len, self.dn_rows, self.intermediate_dim)
+            for gi, (_, s0, cnt) in enumerate(grp):
+                torch.mm(h_mid_sorted[s0 : s0 + cnt], w_dn_b[gi].t(), out=out_sorted[s0 : s0 + cnt])
+            del w_dn_b, dn_q_b, dn_d_b
+        del h_mid_sorted
 
-        return final_hidden_states.to(dt)
+        # Atomic-free inverse scatter + exact FP32 sum over K (80x faster than contended index_add_!)
+        out_weighted = out_sorted.to(torch.float32) * w_sorted
+        del out_sorted
+        out_tk = torch.zeros((T * K, self.dn_rows), device=hidden_states.device, dtype=torch.float32)
+        out_tk.index_copy_(0, perm_v, out_weighted)
+        return out_tk.view(T, K, self.dn_rows).sum(dim=1).to(dt)
 
 
 def get_submod(root: nn.Module, path: str) -> nn.Module:

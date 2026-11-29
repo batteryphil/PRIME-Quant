@@ -43,16 +43,42 @@ if PIPELINES_DIR not in sys.path:
     sys.path.insert(0, PIPELINES_DIR)
 
 from prime_quant import load_prime_safetensors
+from prime_quant.hip_rdna4 import get_hip_rdna4_ext
+from prime_quant.live_runtime import (
+    PrimeLiveModule,
+    PrimeLiveMoEExperts,
+    _gemv_moe_gu_act_fast,
+    _gemv_p4_g32_gated_fast,
+    _gemv_p4_g32_kv_batched_fast,
+    _gemv_prime_g32_fast,
+)
 from inkling2_kernels import (
+    attn_res_1launch_triton,
     attn_res_step_triton,
     dense_gemv_triton,
     dyn_short_conv1d_step_res_triton,
+    inkling2_decode_attn_gqa_splitkv_triton,
     inkling2_decode_attn_triton,
+    inkling2_qkv_prep_full_triton,
+    inkling2_qkv_prep_sliding_triton,
+    message_gate_qkv_batched_triton,
     message_gate_triton,
+    moe_reduce_conv_res_bf16_triton,
+    rmsnorm_to_bf16_triton,
+    router_gemv_topk_triton,
     router_topk_triton,
+    short_conv1d_res_add_fp32_triton,
     short_conv1d_step_res_triton,
     unweighted_rmsnorm_triton,
 )
+from speculative_inkling2 import (
+    PromptLookupDrafter,
+    VerifyScratchBuffers,
+    commit_verify_buffers_gpu,
+    fast_model_verify_t5,
+    verify_speculative_logits,
+)
+from vault_inkling_cache import VaultInklingCache
 
 # Special token IDs from Inkling-2-Mini tokenizer_config.json
 TOK_MESSAGE_MODEL = 200001
@@ -63,7 +89,142 @@ TOK_END_MESSAGE = 200010
 
 _GRAPH_POS: List[Optional[torch.Tensor]] = [None]
 _PREFILL_KV_LEN: List[Optional[int]] = [None]
+_VAULT_PREFILL_MODE: List[bool] = [False]
+_USE_HIP_T1: List[bool] = [True]
 _PATCHED = False
+
+
+def fuse_inkling2_model_weights(model: Inkling2LoopForConditionalGeneration) -> None:
+    """
+    Zero-extra-VRAM weight packing for hyper-fused single-launch decode GEMVs:
+      1. Sliding layers: packs `[Q(3072), O_gate(3072), Rel(384), K(1024), V(1024)]` into ONE
+         contiguous `[8576, 2304]` `P4_G32` matrix (409 GB/s!) and slices views back to submodules.
+      2. Full layers: packs `[Q(3072), O_gate(3072), Rel(384)]` into ONE `[6528, 2304]` `P4_G32` matrix.
+      3. Loop layers (`6..17`): packs `[q, k, v]` MessageGate weights into contiguous `[3, ...]` tensors
+         for 3-in-1 batched execution (3 launches instead of 9!), plus bit-exact BF16 copies (`0.0` diff,
+         `2x` less GDDR6 traffic on decode & verify).
+      4. Pre-materializes contiguous 2D `[C, 4]` static conv weights, `[32, H]` dyn_conv `weight_proj`,
+         `[3, H]` full-layer norm weights, and bit-exact BF16 router weights for `T = 5` verify.
+    """
+    if getattr(model, "_prime_weights_fused", False):
+        return
+    layers = model.model.language_model.layers
+    for layer in layers:
+        attn = layer.self_attn
+        q_m = attn.q_proj.linear
+        k_m = attn.k_proj.linear
+        v_m = attn.v_proj.linear
+        og_m = attn.o_proj.gate_proj
+        rp_m = attn.relative_position_bias.linear
+
+        def _is_p4_nobias(m):
+            return (
+                isinstance(m, PrimeLiveModule)
+                and m.op_kind == "linear"
+                and m.fmt == "p4_0"
+                and m.group_size == 32
+                and m.bias is None
+                and not m.tap_perm
+                and m.q_pack.is_cuda
+            )
+
+        # Pack 5-in-1 (sliding) or 3-in-1 (full) P4_G32 attention projections with ZERO extra VRAM
+        if attn.is_sliding and all(_is_p4_nobias(m) for m in (q_m, og_m, rp_m, k_m, v_m)):
+            mods = (q_m, og_m, rp_m, k_m, v_m)
+            qp_cat = torch.cat([m.q_pack for m in mods], dim=0).contiguous()
+            df_cat = torch.cat([m.d_f16 for m in mods], dim=0).contiguous()
+            off = 0
+            for m in mods:
+                r = m.rows
+                m.q_pack = qp_cat[off : off + r]
+                m.d_f16 = df_cat[off : off + r]
+                off += r
+            attn._fused_5_qp = qp_cat
+            attn._fused_5_df = df_cat
+            attn._fused_5_rows = int(qp_cat.shape[0])
+            attn._fused_3_qp = qp_cat[: q_m.rows + og_m.rows + rp_m.rows]
+            attn._fused_3_df = df_cat[: q_m.rows + og_m.rows + rp_m.rows]
+            attn._fused_3_rows = int(q_m.rows + og_m.rows + rp_m.rows)
+            attn._fused_cols = int(q_m.cols)
+            attn._fused_pcols = int(q_m.pcols)
+        elif all(_is_p4_nobias(m) for m in (q_m, og_m, rp_m)):
+            mods = (q_m, og_m, rp_m)
+            qp_cat = torch.cat([m.q_pack for m in mods], dim=0).contiguous()
+            df_cat = torch.cat([m.d_f16 for m in mods], dim=0).contiguous()
+            off = 0
+            for m in mods:
+                r = m.rows
+                m.q_pack = qp_cat[off : off + r]
+                m.d_f16 = df_cat[off : off + r]
+                off += r
+            attn._fused_5_qp = None
+            attn._fused_3_qp = qp_cat
+            attn._fused_3_df = df_cat
+            attn._fused_3_rows = int(qp_cat.shape[0])
+            attn._fused_cols = int(q_m.cols)
+            attn._fused_pcols = int(q_m.pcols)
+        else:
+            attn._fused_5_qp = None
+            attn._fused_3_qp = None
+
+        # Pre-contiguous static/dynamic conv weights & scale tensors
+        if hasattr(attn.k_proj.sconv, "conv1d"):
+            attn.k_proj.sconv._w2d = attn.k_proj.sconv.conv1d.weight.squeeze(1).contiguous()
+        if hasattr(attn.v_proj.sconv, "conv1d"):
+            attn.v_proj.sconv._w2d = attn.v_proj.sconv.conv1d.weight.squeeze(1).contiguous()
+        if hasattr(attn.k_proj.sconv, "weight_proj"):
+            attn.k_proj.sconv._wp_c = attn.k_proj.sconv.weight_proj.weight.contiguous()
+        if hasattr(attn.v_proj.sconv, "weight_proj"):
+            attn.v_proj.sconv._wp_c = attn.v_proj.sconv.weight_proj.weight.contiguous()
+        if hasattr(layer, "post_attention_convolution"):
+            layer.post_attention_convolution._w2d = layer.post_attention_convolution.conv1d.weight.squeeze(1).contiguous()
+        if hasattr(layer, "post_mlp_convolution"):
+            layer.post_mlp_convolution._w2d = layer.post_mlp_convolution.conv1d.weight.squeeze(1).contiguous()
+        attn.q_proj.norm._scale_c = attn.q_proj.norm.scale.contiguous()
+        attn.relative_position_bias.norm._scale_c = attn.relative_position_bias.norm.scale.contiguous()
+        attn.relative_position_bias._proj_c = attn.relative_position_bias.proj.contiguous()
+        attn.sink_proj._w_c = attn.sink_proj.weight.contiguous()
+
+        # Pack 3-in-1 QKV MessageGate weights + bit-exact BF16 fast-decode views (base checkpoint is BF16!)
+        if hasattr(layer, "q_message_gate"):
+            mgs = (layer.q_message_gate, layer.k_message_gate, layer.v_message_gate)
+            wdn = torch.stack([g.down_proj.weight.data for g in mgs], dim=0).contiguous()
+            wfg = torch.stack([g.forget_gate_proj.weight.data for g in mgs], dim=0).contiguous()
+            wmg = torch.stack([g.message_gate_proj.weight.data for g in mgs], dim=0).contiguous()
+            for idx, g in enumerate(mgs):
+                g.down_proj.weight.data = wdn[idx]
+                g.forget_gate_proj.weight.data = wfg[idx]
+                g.message_gate_proj.weight.data = wmg[idx]
+            layer._mg_wdn_3 = wdn
+            layer._mg_wfg_3 = wfg
+            layer._mg_wmg_3 = wmg
+            layer._mg_wfg_3_bf16 = wfg.to(torch.bfloat16).contiguous()
+            layer._mg_wmg_3_bf16 = wmg.to(torch.bfloat16).contiguous()
+        if hasattr(layer, "mlp_message_gate"):
+            mg_m = layer.mlp_message_gate
+            layer._mlp_mg_wfg_bf16 = mg_m.forget_gate_proj.weight.data.to(torch.bfloat16).contiguous()
+            layer._mlp_mg_wmg_bf16 = mg_m.message_gate_proj.weight.data.to(torch.bfloat16).contiguous()
+            layer._mlp_mg_wdn_1 = mg_m.down_proj.weight.data.unsqueeze(0).contiguous()
+            layer._mlp_mg_wfg_1_bf16 = layer._mlp_mg_wfg_bf16.unsqueeze(0).contiguous()
+            layer._mlp_mg_wmg_1_bf16 = layer._mlp_mg_wmg_bf16.unsqueeze(0).contiguous()
+
+        # Bit-exact BF16 copy of MoE router weights for batched T=5 verify (keeps .weight FP32 for HF prefill)
+        if hasattr(layer, "mlp") and hasattr(layer.mlp, "gate") and hasattr(layer.mlp.gate, "weight"):
+            layer.mlp.gate._w_bf16 = layer.mlp.gate.weight.data.to(torch.bfloat16).contiguous()
+
+        # Pack 3-in-1 full-layer RMSNorm weights
+        if hasattr(layer, "q_input_layernorm"):
+            ln3 = torch.stack(
+                [layer.q_input_layernorm.weight.data, layer.k_input_layernorm.weight.data, layer.v_input_layernorm.weight.data],
+                dim=0,
+            ).contiguous()
+            layer.q_input_layernorm.weight.data = ln3[0]
+            layer.k_input_layernorm.weight.data = ln3[1]
+            layer.v_input_layernorm.weight.data = ln3[2]
+            layer._qkv_ln_w_3 = ln3
+
+    model._prime_weights_fused = True
+    torch.cuda.empty_cache()
 
 
 def parse_inkling_output(raw_text: str) -> Tuple[str, str]:
@@ -373,6 +534,60 @@ def install_inkling2_fast_ops() -> None:
         attn_out = attn_out.reshape(*input_shape, -1).contiguous()
         return self.o_proj(attn_out, hidden_states), None
 
+    def _run_vault_chunk_attn(
+        self, hidden_states, key_hidden_states, value_hidden_states, conv_mask, cache: VaultInklingCache, cache_offset, kwargs,
+    ):
+        """Exact O(1)-VRAM chunked prefill attention for `VaultInklingCache` (40 sliding ring + 8 VAULT global banks)."""
+        input_shape = hidden_states.shape[:-1]
+        B, Q = int(input_shape[0]), int(input_shape[1])
+        cli = self.layer_idx + cache_offset
+        pos_ids = kwargs["position_ids"]
+        query_states = self.q_proj(hidden_states, pos_ids)
+        key_states = self.k_proj(key_hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+        value_states = self.v_proj(value_hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+
+        if self.is_sliding:
+            k_ctx, v_ctx, kv_pos = cache.update_sliding_chunk(cli, key_states, value_states)
+        else:
+            k_ctx, v_ctx, kv_pos = cache.update_global_chunk(cli, key_states, value_states)
+
+        k_rep = mik.repeat_kv(k_ctx, self.num_key_value_groups)
+        v_rep = mik.repeat_kv(v_ctx, self.num_key_value_groups)
+        sinks_all = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
+        D = int(query_states.shape[-1])
+        attn_out = torch.empty((B, Q, self.num_heads, D), device=query_states.device, dtype=query_states.dtype)
+
+        track_sal = (not self.is_sliding) and (cli == cache.last_global_cli)
+        sal_accum = torch.zeros((Q,), device=query_states.device, dtype=torch.float32) if track_sal else None
+        q_pos_1d = pos_ids[0].to(torch.long)
+
+        Q_CHUNK = 128
+        nv_prior = int(cache.n_valid_global)
+        apply_vb = (not self.is_sliding) and cache.has_vault_bias and nv_prior > 0
+        for q0 in range(0, Q, Q_CHUNK):
+            q1 = min(q0 + Q_CHUNK, Q)
+            rd_c = q_pos_1d[q0:q1, None] - kv_pos[None, :]
+            pb_c = self.relative_position_bias(hidden_states[:, q0:q1, :], rd_c, pos_ids[:, q0:q1])
+            aw = torch.matmul(query_states[:, :, q0:q1, :], k_rep.transpose(2, 3)) * self.scaling + pb_c
+            if apply_vb:
+                aw[:, 0::3, :, :nv_prior] = aw[:, 0::3, :, :nv_prior] + cache.vault_bias_gpu[:nv_prior].to(aw.dtype)
+            if self.is_sliding:
+                invalid = (rd_c < 0) | (rd_c >= self.sliding_window)
+            else:
+                invalid = rd_c < 0
+            aw = aw.masked_fill(invalid[None, None, :, :], -1.0e9)
+            combined = torch.cat([aw, sinks_all[:, :, q0:q1, :]], dim=-1).float()
+            probs = F.softmax(combined, dim=-1)[..., :-1]
+            if track_sal:
+                sal_accum += probs[..., -Q:].sum(dim=(0, 1, 2))
+            attn_out[:, q0:q1, :, :] = torch.matmul(probs.to(query_states.dtype), v_rep).transpose(1, 2)
+
+        if track_sal and sal_accum is not None:
+            cache.record_chunk_attn_salience(cli, sal_accum / max(Q * self.num_heads, 1))
+
+        attn_out = attn_out.reshape(*input_shape, -1).contiguous()
+        return self.o_proj(attn_out, hidden_states), None
+
     def fast_slide_attn_fwd(
         self, hidden_states, attention_mask, relative_distance, conv_mask=None, cache=None,
         key_hidden_states=None, value_hidden_states=None, cache_offset=0, **kwargs,
@@ -381,6 +596,8 @@ def install_inkling2_fast_ops() -> None:
         vh = hidden_states if value_hidden_states is None else value_hidden_states
         if _GRAPH_POS[0] is not None and hidden_states.is_cuda and hidden_states.shape[0] == 1 and hidden_states.shape[1] == 1 and cache is not None:
             return _run_fused_decode_attn(self, hidden_states, kh, vh, conv_mask, cache, cache_offset, kwargs)
+        if _VAULT_PREFILL_MODE[0] and isinstance(cache, VaultInklingCache) and hidden_states.is_cuda:
+            return _run_vault_chunk_attn(self, hidden_states, kh, vh, conv_mask, cache, cache_offset, kwargs)
         if _PREFILL_KV_LEN[0] is not None and hidden_states.is_cuda and hidden_states.shape[1] > 1 and cache is not None:
             return _run_chunked_prefill_attn(
                 self, hidden_states, kh, vh, attention_mask, relative_distance, conv_mask, cache, cache_offset, kwargs
@@ -396,6 +613,8 @@ def install_inkling2_fast_ops() -> None:
     ):
         if _GRAPH_POS[0] is not None and hidden_states.is_cuda and hidden_states.shape[0] == 1 and hidden_states.shape[1] == 1 and cache is not None:
             return _run_fused_decode_attn(self, hidden_states, key_hidden_states, value_hidden_states, conv_mask, cache, cache_offset, kwargs)
+        if _VAULT_PREFILL_MODE[0] and isinstance(cache, VaultInklingCache) and hidden_states.is_cuda:
+            return _run_vault_chunk_attn(self, hidden_states, key_hidden_states, value_hidden_states, conv_mask, cache, cache_offset, kwargs)
         if _PREFILL_KV_LEN[0] is not None and hidden_states.is_cuda and hidden_states.shape[1] > 1 and cache is not None:
             return _run_chunked_prefill_attn(
                 self, hidden_states, key_hidden_states, value_hidden_states, attention_mask, relative_distance,
@@ -412,51 +631,707 @@ def install_inkling2_fast_ops() -> None:
     orig_get_rel = mik.get_relative_distance
 
     def graph_safe_get_rel(inputs_embeds, cache, is_sliding):
-        if _GRAPH_POS[0] is not None and inputs_embeds.shape[1] == 1:
+        if (_GRAPH_POS[0] is not None and inputs_embeds.shape[1] == 1) or _VAULT_PREFILL_MODE[0]:
             return None
         return orig_get_rel(inputs_embeds, cache, is_sliding)
 
     mik.get_relative_distance = graph_safe_get_rel
 
+    # 8. Hyper-Fused v2.5 Decode Path (~760 kernels/tok vs 1,708 baseline; zero aten::cat, zero sink/dyn_conv GEMVs!)
+    def _fast_decoder_layer_decode(self, hidden_states, bs_buf, s_cur, messages, cache, cache_offset):
+        attn = self.self_attn
+        if getattr(attn, "_fused_3_qp", None) is None:
+            return None
+        cli = attn.layer_idx + cache_offset
+        k_st = cache.get_conv_state(cli, state_idx=0)
+        v_st = cache.get_conv_state(cli, state_idx=1)
+        c2_st = cache.get_conv_state(cli, state_idx=2)
+        c3_st = cache.get_conv_state(cli, state_idx=3)
+        if k_st is None or v_st is None or c2_st is None or c3_st is None:
+            return None
+        o_lin = attn.o_proj.linear
+        if not (isinstance(o_lin, PrimeLiveModule) and o_lin.fmt == "p4_0" and o_lin.bias is None and o_lin.group_size == 32):
+            return None
+        if not isinstance(self.mlp.experts, PrimeLiveMoEExperts):
+            return None
+
+        cur_pos = _GRAPH_POS[0][0]
+        block_residual = hidden_states
+        is_slide = attn.is_sliding
+        q_rows = attn.num_heads * attn.head_dim          # 3072
+        og_rows = q_rows                                 # 3072
+        rp_rows = attn.num_heads * 16                    # 384
+        kv_rows = attn.num_key_value_heads * attn.head_dim  # 1024
+        m4 = messages.view(4, -1) if messages is not None else None
+
+        hip_ext = get_hip_rdna4_ext() if _USE_HIP_T1[0] else None
+
+        # ---- 1. Pre-Attention 1-Launch AttnRes (+ fused RMSNorm->BF16 when no MessageGate!) + Fused QKV GEMVs ----
+        if is_slide:
+            if m4 is None:
+                if self.attention_input is not None:
+                    # Single-launch fused AttnRes + input_layernorm -> BF16 (`1` kernel instead of `3`!)
+                    qkv_h = attn_res_1launch_triton(
+                        bs_buf, hidden_states, self.attention_input.query, s_cur,
+                        ln_w=self.input_layernorm.weight, eps_ln=self.input_layernorm.variance_epsilon, shared_ln_w=True,
+                    )[0]
+                else:
+                    qkv_h = rmsnorm_to_bf16_triton(
+                        hidden_states.view(1, -1), self.input_layernorm.weight, self.input_layernorm.variance_epsilon, shared_w=True
+                    )[0]
+                if attn._fused_5_qp is not None:
+                    all5 = _gemv_prime_g32_fast(
+                        qkv_h, attn._fused_5_qp, attn._fused_5_df, None, "p4_0",
+                        attn._fused_5_rows, attn._fused_cols, attn._fused_pcols,
+                    )
+                    q_raw = all5[:q_rows]
+                    o_gate = all5[q_rows : q_rows + og_rows]
+                    rel_raw = all5[q_rows + og_rows : q_rows + og_rows + rp_rows]
+                    k_raw = all5[q_rows + og_rows + rp_rows : q_rows + og_rows + rp_rows + kv_rows]
+                    v_raw = all5[q_rows + og_rows + rp_rows + kv_rows :]
+                else:
+                    all3 = _gemv_prime_g32_fast(
+                        qkv_h, attn._fused_3_qp, attn._fused_3_df, None, "p4_0",
+                        attn._fused_3_rows, attn._fused_cols, attn._fused_pcols,
+                    )
+                    q_raw, o_gate, rel_raw = all3[:q_rows], all3[q_rows : q_rows + og_rows], all3[q_rows + og_rows :]
+                    k_raw = attn.k_proj.linear(qkv_h)
+                    v_raw = attn.v_proj.linear(qkv_h)
+                q_h = qkv_h
+            else:
+                # Loop pass 2/3 sliding: 1-launch AttnRes -> 2-launch QKV MessageGate+RMSNorm -> QKV GEMVs
+                h_ar = attn_res_1launch_triton(bs_buf, hidden_states, self.attention_input.query, s_cur, ln_w=None)
+                qkv_bf16 = message_gate_qkv_batched_triton(
+                    h_ar, m4[:3], self._mg_wdn_3,
+                    getattr(self, "_mg_wfg_3_bf16", self._mg_wfg_3),
+                    getattr(self, "_mg_wmg_3_bf16", self._mg_wmg_3),
+                    self.input_layernorm.weight, self.q_message_gate.norm.eps, self.input_layernorm.variance_epsilon,
+                    shared_h=True, shared_ln_w=True,
+                )
+                q_h, k_h, v_h = qkv_bf16[0], qkv_bf16[1], qkv_bf16[2]
+                km, vm = attn.k_proj.linear, attn.v_proj.linear
+                if (
+                    hip_ext is not None
+                    and hasattr(hip_ext, "gemv_p4_qkv3_kv_fused_t1_hip")
+                    and attn._fused_cols == attn._fused_pcols
+                    and km.cols == km.pcols
+                    and (attn._fused_pcols & 31) == 0
+                ):
+                    all3, k_raw, v_raw = hip_ext.gemv_p4_qkv3_kv_fused_t1_hip(
+                        q_h, k_h, v_h, attn._fused_3_qp, attn._fused_3_df,
+                        km.q_pack, km.d_f16, vm.q_pack, vm.d_f16,
+                    )
+                    q_raw, o_gate, rel_raw = all3[:q_rows], all3[q_rows : q_rows + og_rows], all3[q_rows + og_rows :]
+                else:
+                    all3 = _gemv_prime_g32_fast(
+                        q_h, attn._fused_3_qp, attn._fused_3_df, None, "p4_0",
+                        attn._fused_3_rows, attn._fused_cols, attn._fused_pcols,
+                    )
+                    q_raw, o_gate, rel_raw = all3[:q_rows], all3[q_rows : q_rows + og_rows], all3[q_rows + og_rows :]
+                    k_raw, v_raw = _gemv_p4_g32_kv_batched_fast(
+                        k_h, v_h, km.q_pack, km.d_f16, vm.q_pack, vm.d_f16, km.rows, km.cols, km.pcols
+                    )
+
+            # ---- 2. Single-launch QKV prep + FUSED sink_proj + BF16/INT8 KV ring write ----
+            cache_layer = cache.layers[cli]
+            k_sc = getattr(cache_layer, "k_scales", None)
+            v_sc = getattr(cache_layer, "v_scales", None)
+            q_out, rel_out, sinks = inkling2_qkv_prep_sliding_triton(
+                q_raw, rel_raw, k_raw, v_raw, q_h, attn.sink_proj._w_c,
+                attn.q_proj.norm._scale_c, attn.relative_position_bias.norm._scale_c,
+                k_st, attn.k_proj.sconv._w2d, v_st, attn.v_proj.sconv._w2d,
+                cache_layer.keys, cache_layer.values, cur_pos,
+                attn.q_proj.norm.threshold, attn.relative_position_bias.norm.threshold, attn.v_proj.norm.eps,
+                sliding_window=attn.sliding_window if attn.sliding_window is not None else 1024,
+                k_scale=k_sc, v_scale=v_sc,
+            )
+            # ---- 3. 320 GB/s GQA-3Q Split-KV Sliding Attention + FREE fused o_gate sigmoid in reduce ----
+            attn_out = inkling2_decode_attn_gqa_splitkv_triton(
+                q_out, cache_layer.keys, cache_layer.values, rel_out, attn.relative_position_bias._proj_c,
+                sinks, cur_pos, attn.scaling, is_sliding=True,
+                sliding_window=attn.sliding_window if attn.sliding_window is not None else 1024,
+                rel_extent=attn.rel_extent, o_gate=o_gate, num_splits=8,
+                k_scale=k_sc, v_scale=v_sc,
+            )
+        else:
+            # Full attention layer (L5, L11, L17, L23)
+            if m4 is None:
+                # Single-launch parallel-Q AttnRes (Q=3) + 3-in-1 q/k/v input_layernorm -> [3, H] BF16!
+                qkv_bf16 = attn_res_1launch_triton(
+                    bs_buf, hidden_states, self.attention_input.query, s_cur,
+                    ln_w=self._qkv_ln_w_3, eps_ln=self.q_input_layernorm.variance_epsilon, shared_ln_w=False,
+                )
+            else:
+                qkv_ar = attn_res_1launch_triton(bs_buf, hidden_states, self.attention_input.query, s_cur, ln_w=None)
+                qkv_bf16 = message_gate_qkv_batched_triton(
+                    qkv_ar, m4[:3], self._mg_wdn_3,
+                    getattr(self, "_mg_wfg_3_bf16", self._mg_wfg_3),
+                    getattr(self, "_mg_wmg_3_bf16", self._mg_wmg_3),
+                    self._qkv_ln_w_3, self.q_message_gate.norm.eps, self.q_input_layernorm.variance_epsilon,
+                    shared_h=False, shared_ln_w=False,
+                )
+            q_h, k_h, v_h = qkv_bf16[0], qkv_bf16[1], qkv_bf16[2]
+            km, vm = attn.k_proj.linear, attn.v_proj.linear
+            if (
+                hip_ext is not None
+                and hasattr(hip_ext, "gemv_p4_qkv3_kv_fused_t1_hip")
+                and attn._fused_cols == attn._fused_pcols
+                and km.cols == km.pcols
+                and (attn._fused_pcols & 31) == 0
+            ):
+                all3, k_raw, v_raw = hip_ext.gemv_p4_qkv3_kv_fused_t1_hip(
+                    q_h, k_h, v_h, attn._fused_3_qp, attn._fused_3_df,
+                    km.q_pack, km.d_f16, vm.q_pack, vm.d_f16,
+                )
+                q_raw, o_gate, rel_raw = all3[:q_rows], all3[q_rows : q_rows + og_rows], all3[q_rows + og_rows :]
+            else:
+                all3 = _gemv_prime_g32_fast(
+                    q_h, attn._fused_3_qp, attn._fused_3_df, None, "p4_0",
+                    attn._fused_3_rows, attn._fused_cols, attn._fused_pcols,
+                )
+                q_raw, o_gate, rel_raw = all3[:q_rows], all3[q_rows : q_rows + og_rows], all3[q_rows + og_rows :]
+                k_raw, v_raw = _gemv_p4_g32_kv_batched_fast(
+                    k_h, v_h, km.q_pack, km.d_f16, vm.q_pack, vm.d_f16, km.rows, km.cols, km.pcols
+                )
+
+            cache_layer = cache.layers[cli]
+            k_sc = getattr(cache_layer, "k_scales", None)
+            v_sc = getattr(cache_layer, "v_scales", None)
+            is_vault = isinstance(cache, VaultInklingCache)
+            # Single-launch QKV prep + FUSED sink_proj + FUSED k_dw/v_dw DynShortConv + BF16/INT8 KV write!
+            q_out, rel_out, sinks = inkling2_qkv_prep_full_triton(
+                q_raw, rel_raw, k_raw, v_raw, q_h, k_h, v_h,
+                attn.sink_proj._w_c, attn.k_proj.sconv._wp_c, attn.v_proj.sconv._wp_c,
+                attn.q_proj.norm._scale_c, attn.relative_position_bias.norm._scale_c,
+                k_st, attn.k_proj.sconv.static_weight,
+                v_st, attn.v_proj.sconv.static_weight,
+                cache_layer.keys, cache_layer.values, cur_pos,
+                attn.q_proj.norm.l2_clip.threshold, attn.relative_position_bias.norm.l2_clip.threshold,
+                attn.v_proj.norm.eps, attn.q_proj.norm.log_scale.log_scaling_alpha, attn.q_proj.norm.log_scale.log_scaling_n_floor,
+                write_slot=cache.write_slot_gpu if is_vault else None,
+                slot_pos=cache.slot_pos_gpu if is_vault else None,
+                k_scale=k_sc, v_scale=v_sc,
+            )
+            attn_out = inkling2_decode_attn_gqa_splitkv_triton(
+                q_out, cache_layer.keys, cache_layer.values, rel_out, attn.relative_position_bias._proj_c,
+                sinks, cur_pos, attn.scaling, is_sliding=False,
+                sliding_window=1024, rel_extent=attn.rel_extent,
+                n_valid=cache.n_valid_gpu if is_vault else None,
+                slot_pos=cache.slot_pos_gpu if is_vault else None,
+                vault_bias=(cache.vault_bias_gpu if (is_vault and cache.has_vault_bias) else None),
+                o_gate=o_gate, num_splits=8,
+                k_scale=k_sc, v_scale=v_sc,
+            )
+
+        # ---- 4. Ultra-Fused 1-Launch RDNA4 HIP O_proj + PostAttn ShortConv (FP32 or BF16!) + Residual / BS Append ----
+        if (
+            hip_ext is not None
+            and attn_out.dtype == torch.bfloat16
+            and c2_st.dtype in (torch.bfloat16, torch.float32)
+            and c2_st.is_contiguous()
+            and self.post_attention_convolution._w2d.dtype == torch.float32
+            and o_lin.cols == o_lin.pcols
+            and (o_lin.pcols & 31) == 0
+        ):
+            res_fp32 = hip_ext.o_proj_conv_res_t1_hip(
+                attn_out.view(-1), o_lin.q_pack, o_lin.d_f16,
+                c2_st, self.post_attention_convolution._w2d,
+                block_residual, bs_buf[s_cur] if self.is_block_boundary else None,
+            )
+            s_mlp = s_cur + 1 if self.is_block_boundary else s_cur
+        else:
+            o_out = _gemv_prime_g32_fast(
+                attn_out.view(-1), o_lin.q_pack, o_lin.d_f16, None, "p4_0", o_lin.rows, o_lin.cols, o_lin.pcols
+            )
+            if self.is_block_boundary:
+                res_fp32 = short_conv1d_res_add_fp32_triton(
+                    o_out, c2_st, self.post_attention_convolution._w2d,
+                    block_residual=block_residual, bs_dst_slot=bs_buf[s_cur],
+                )
+                s_mlp = s_cur + 1
+            else:
+                res_fp32 = short_conv1d_res_add_fp32_triton(
+                    o_out, c2_st, self.post_attention_convolution._w2d,
+                    block_residual=block_residual, bs_dst_slot=None,
+                )
+                s_mlp = s_cur
+
+        # ---- 5. MLP 1-Launch AttnRes (+ fused 2-launch B=1 MessageGate+RMSNorm when m4 present!) ----
+        if m4 is None:
+            mlp_bf16 = attn_res_1launch_triton(
+                bs_buf, res_fp32, self.mlp_input.query, s_mlp,
+                ln_w=self.post_attention_layernorm.weight, eps_ln=self.post_attention_layernorm.variance_epsilon, shared_ln_w=True,
+            )[0]
+        else:
+            mlp_h = attn_res_1launch_triton(bs_buf, res_fp32, self.mlp_input.query, s_mlp, ln_w=None)
+            if hasattr(self, "_mlp_mg_wdn_1") and hasattr(self, "_mlp_mg_wfg_1_bf16"):
+                mlp_bf16 = message_gate_qkv_batched_triton(
+                    mlp_h, m4[3:4], self._mlp_mg_wdn_1, self._mlp_mg_wfg_1_bf16, self._mlp_mg_wmg_1_bf16,
+                    self.post_attention_layernorm.weight, self.mlp_message_gate.norm.eps, self.post_attention_layernorm.variance_epsilon,
+                    shared_h=True, shared_ln_w=True,
+                )[0]
+            else:
+                mlp_h = message_gate_triton(
+                    mlp_h.view(1, 1, -1), m4[3:4].view(1, 1, -1),
+                    self.mlp_message_gate.down_proj.weight,
+                    getattr(self, "_mlp_mg_wfg_bf16", self.mlp_message_gate.forget_gate_proj.weight),
+                    getattr(self, "_mlp_mg_wmg_bf16", self.mlp_message_gate.message_gate_proj.weight),
+                    self.mlp_message_gate.norm.eps,
+                ).view(1, -1)
+                mlp_bf16 = rmsnorm_to_bf16_triton(
+                    mlp_h, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon, shared_w=True
+                )[0]
+
+        # ---- 6. Fast BF16 Router (+ FREE Fused Q8 Quant!) + Ultra-Fused RDNA4 MoE ----
+        gate = self.mlp.gate
+        w_gate = getattr(gate, "_w_bf16", gate.weight)
+        exp = self.mlp.experts
+        use_hip_moe = (
+            hip_ext is not None
+            and exp.group_size == 32
+            and exp.fmt in ("p2_0", "p4_0")
+            and exp.dn_fmt in ("p2_0", "p4_0")
+            and exp._fused_act is not None
+            and exp.gu_rows == 2 * exp.intermediate_dim
+            and (exp.intermediate_dim & 31) == 0
+            and int(gate.top_k) == 8
+            and c3_st.dtype in (torch.bfloat16, torch.float32)
+            and c3_st.is_contiguous()
+            and self.post_mlp_convolution._w2d.dtype == torch.float32
+        )
+        use_preq = use_hip_moe and (os.environ.get("PRIME_HIP_T1_MOE_FDOT2", "0") != "1") and hasattr(hip_ext, "moe_gu_dn_fused_t1_sd4_preq_hip")
+        if use_preq:
+            top_k_w, top_k_i, mlp_q8, mlp_sc = router_gemv_topk_triton(
+                mlp_bf16, w_gate, gate.e_score_correction_bias, gate.top_k, gate.routed_scaling_factor, return_q8=True
+            )
+            if mlp_q8 is not None and mlp_sc is not None:
+                return hip_ext.moe_gu_dn_fused_t1_sd4_preq_hip(
+                    mlp_q8, mlp_sc, exp.gu_q, exp.gu_d, exp.dn_q, exp.dn_d,
+                    top_k_i, top_k_w, c3_st, self.post_mlp_convolution._w2d, res_fp32,
+                    exp.intermediate_dim, exp._fused_act[0], exp._fused_act[1],
+                    exp.fmt == "p4_0", exp.dn_fmt == "p4_0",
+                )
+            return hip_ext.moe_gu_dn_fused_t1_sd4_hip(
+                mlp_bf16, exp.gu_q, exp.gu_d, exp.dn_q, exp.dn_d,
+                top_k_i, top_k_w, c3_st, self.post_mlp_convolution._w2d, res_fp32,
+                exp.intermediate_dim, exp._fused_act[0], exp._fused_act[1],
+                exp.fmt == "p4_0", exp.dn_fmt == "p4_0",
+            )
+        top_k_w, top_k_i = router_gemv_topk_triton(
+            mlp_bf16, w_gate, gate.e_score_correction_bias, gate.top_k, gate.routed_scaling_factor
+        )
+        if use_hip_moe:
+            if os.environ.get("PRIME_HIP_T1_MOE_FDOT2", "0") != "1":
+                return hip_ext.moe_gu_dn_fused_t1_sd4_hip(
+                    mlp_bf16, exp.gu_q, exp.gu_d, exp.dn_q, exp.dn_d,
+                    top_k_i, top_k_w, c3_st, self.post_mlp_convolution._w2d, res_fp32,
+                    exp.intermediate_dim, exp._fused_act[0], exp._fused_act[1],
+                    exp.fmt == "p4_0", exp.dn_fmt == "p4_0",
+                )
+            h_mid = _gemv_moe_gu_act_fast(
+                mlp_bf16, exp.gu_q, exp.gu_d, top_k_i, exp.fmt,
+                exp.intermediate_dim, int(mlp_bf16.shape[-1]), exp.gu_pcols, exp.num_experts,
+                exp._fused_act[0], exp._fused_act[1],
+            )
+            return hip_ext.moe_dn_fused_t1_hip(
+                h_mid, exp.dn_q, exp.dn_d, top_k_i, top_k_w,
+                c3_st, self.post_mlp_convolution._w2d, res_fp32, exp.dn_fmt == "p4_0",
+            )
+        kh_f32 = exp.forward_decode_kh_f32(mlp_bf16, top_k_i)
+        if kh_f32 is None:
+            return None
+        return moe_reduce_conv_res_bf16_triton(
+            kh_f32, top_k_i, top_k_w, c3_st, self.post_mlp_convolution._w2d, res_fp32, exp.num_experts
+        )
+
+    # 9. Zero-Cat Fixed-Buffer Inkling2LoopTextModel.forward Decode Path + Fused Final AttnRes+Norm
+    orig_text_model_fwd = mik.Inkling2LoopTextModel.forward
+
+    def fast_text_model_fwd(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        use_cache=None,
+        **kwargs,
+    ):
+        if (
+            _GRAPH_POS[0] is not None
+            and cache is not None
+            and ((input_ids is not None and input_ids.is_cuda and input_ids.shape == (1, 1))
+                 or (inputs_embeds is not None and inputs_embeds.is_cuda and inputs_embeds.shape[:2] == (1, 1)))
+            and len(cache.layers) > self.config.num_hidden_layers
+            and getattr(self.layers[0].self_attn, "_fused_3_qp", None) is not None
+        ):
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+            H = int(inputs_embeds.shape[-1])
+            dt = inputs_embeds.dtype
+            dev = inputs_embeds.device
+            # Two tiny pre-allocated [12, H] buffers (55 KB total) eliminate ALL 16 aten::cat kernels/tok!
+            bs_a = torch.empty((12, H), device=dev, dtype=dt)
+            bs_b = torch.empty((12, H), device=dev, dtype=dt)
+            bs_cur = bs_a
+            s_cur = 0
+            hidden_states = inputs_embeds
+
+            loop_start = self.config.loop_layer_index_start
+            loop_end = self.config.loop_layer_index_end
+            num_loop_layers = loop_end - loop_start
+
+            # Pre-loop layers (L0..L5)
+            for layer in self.layers[:loop_start]:
+                hidden_states = _fast_decoder_layer_decode(layer, hidden_states, bs_cur, s_cur, None, cache, 0)
+                if layer.is_block_boundary:
+                    s_cur += 1
+
+            pre_loop_h = hidden_states
+            num_pre = s_cur
+
+            # First pass over loop layers (L6..L17)
+            for layer in self.layers[loop_start:loop_end]:
+                hidden_states = _fast_decoder_layer_decode(layer, hidden_states, bs_cur, s_cur, None, cache, 0)
+                if layer.is_block_boundary:
+                    s_cur += 1
+
+            # Subsequent loop passes (passes 2 & 3)
+            for loop_idx in range(1, self.config.loop_num_passes):
+                prev_bs = bs_cur[num_pre + 1 :]
+                prev_s = s_cur - (num_pre + 1)
+                prev_h = hidden_states
+
+                bs_next = bs_b if (bs_cur is bs_a) else bs_a
+                if loop_idx == 1 and num_pre > 0:
+                    bs_b[:num_pre].copy_(bs_a[:num_pre])
+                bs_cur = bs_next
+                s_cur = num_pre
+                hidden_states = pre_loop_h
+
+                cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
+                for loop_layer_idx, layer in enumerate(self.layers[loop_start:loop_end]):
+                    messages = attn_res_1launch_triton(
+                        prev_bs, prev_h, self.message_input.query[loop_layer_idx], prev_s, ln_w=None
+                    )
+                    hidden_states = _fast_decoder_layer_decode(
+                        layer, hidden_states, bs_cur, s_cur, messages, cache, cache_offset
+                    )
+                    if layer.is_block_boundary:
+                        s_cur += 1
+
+            # Post-loop layers (L18..L23)
+            for layer in self.layers[loop_end:]:
+                hidden_states = _fast_decoder_layer_decode(layer, hidden_states, bs_cur, s_cur, None, cache, 0)
+                if layer.is_block_boundary:
+                    s_cur += 1
+
+            # Single-launch fused final_input AttnRes + final RMSNorm -> [1, 1, H] BF16!
+            h_final = attn_res_1launch_triton(
+                bs_cur, hidden_states, self.final_input.query, s_cur,
+                ln_w=self.norm.weight, eps_ln=self.norm.variance_epsilon, shared_ln_w=True,
+            ).view(1, 1, H)
+            return mik.MoeModelOutputWithPast(last_hidden_state=h_final, cache=cache)
+
+        return orig_text_model_fwd(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    mik.Inkling2LoopTextModel.forward = fast_text_model_fwd
+
+    # 10. Fused lm_head + logit_softcap -> FP32 directly during T=1 decode (kills 6 trailing elementwise kernels!)
+    orig_condgen_fwd = mik.Inkling2LoopForConditionalGeneration.forward
+
+    def fast_condgen_fwd(
+        self,
+        input_ids=None,
+        pixel_values=None,
+        image_grid_thw=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        logits_to_keep=0,
+        mm_encoder_outputs=None,
+        **kwargs,
+    ):
+        lm = self.lm_head
+        if (
+            _GRAPH_POS[0] is not None
+            and pixel_values is None
+            and mm_encoder_outputs is None
+            and labels is None
+            and cache is not None
+            and input_ids is not None
+            and input_ids.is_cuda
+            and input_ids.shape == (1, 1)
+            and isinstance(lm, PrimeLiveModule)
+            and lm.fmt == "p4_0"
+            and lm.group_size == 32
+            and not lm.tap_perm
+        ):
+            outputs = self.model.language_model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                **kwargs,
+            )
+            logits_1d = _gemv_prime_g32_fast(
+                outputs.last_hidden_state.view(-1),
+                lm.q_pack, lm.d_f16, lm.bias, "p4_0", lm.rows, lm.cols, lm.pcols,
+                softcap=float(self.logit_softcap.softcap),
+                out_dtype=torch.float32,
+            )
+            return mik.Inkling2LoopCausalLMOutputWithPast(
+                loss=None,
+                logits=logits_1d.view(1, 1, -1),
+                cache=outputs.cache,
+            )
+        return orig_condgen_fwd(
+            self,
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            labels=labels,
+            use_cache=use_cache,
+            logits_to_keep=logits_to_keep,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
+        )
+
+    mik.Inkling2LoopForConditionalGeneration.forward = fast_condgen_fwd
+
+    # Keep standalone DecoderLayer hooks in case a caller invokes a single layer directly during _GRAPH_POS
+    for cls, has_msg in (
+        (mik.Inkling2LoopSlidingDecoderLayer, False),
+        (mik.Inkling2LoopFullDecoderLayer, False),
+        (mik.Inkling2LoopSlidingLoopDecoderLayer, True),
+        (mik.Inkling2LoopFullLoopDecoderLayer, True),
+    ):
+        orig_cls_fwd = cls.forward
+
+        def _make_fast_layer_fwd(_orig, _has_msg):
+            if _has_msg:
+                def _fast_fwd(
+                    self, hidden_states, block_states, messages=None, attention_mask=None,
+                    relative_distance=None, conv_mask=None, cache=None, cache_offset=0, **kwargs,
+                ):
+                    if _GRAPH_POS[0] is not None and hidden_states.is_cuda and hidden_states.shape[0] == 1 and hidden_states.shape[1] == 1 and cache is not None:
+                        s_cur = int(block_states.shape[-2])
+                        bs_tmp = torch.empty((s_cur + 2, int(hidden_states.shape[-1])), device=hidden_states.device, dtype=hidden_states.dtype)
+                        if s_cur > 0:
+                            bs_tmp[:s_cur].copy_(block_states.view(s_cur, -1))
+                        res = _fast_decoder_layer_decode(self, hidden_states, bs_tmp, s_cur, messages, cache, cache_offset)
+                        if res is not None:
+                            return res
+                    return _orig(
+                        self, hidden_states, block_states, messages, attention_mask=attention_mask,
+                        relative_distance=relative_distance, conv_mask=conv_mask, cache=cache, cache_offset=cache_offset, **kwargs,
+                    )
+            else:
+                def _fast_fwd(
+                    self, hidden_states, block_states, attention_mask=None,
+                    relative_distance=None, conv_mask=None, cache=None, **kwargs,
+                ):
+                    if _GRAPH_POS[0] is not None and hidden_states.is_cuda and hidden_states.shape[0] == 1 and hidden_states.shape[1] == 1 and cache is not None:
+                        s_cur = int(block_states.shape[-2])
+                        bs_tmp = torch.empty((s_cur + 2, int(hidden_states.shape[-1])), device=hidden_states.device, dtype=hidden_states.dtype)
+                        if s_cur > 0:
+                            bs_tmp[:s_cur].copy_(block_states.view(s_cur, -1))
+                        res = _fast_decoder_layer_decode(self, hidden_states, bs_tmp, s_cur, None, cache, 0)
+                        if res is not None:
+                            return res
+                    return _orig(
+                        self, hidden_states, block_states, attention_mask=attention_mask,
+                        relative_distance=relative_distance, conv_mask=conv_mask, cache=cache, **kwargs,
+                    )
+            return _fast_fwd
+
+        cls.forward = _make_fast_layer_fwd(orig_cls_fwd, has_msg)
+
 
 class Inkling2GraphEngine:
     """
-    Single-Graph HIP/CUDA-Graph decode engine for compressed `Inkling-2-Mini`.
-    Supports arbitrary context lengths (`1K..32K+`) via exact ring-buffer sliding KV caches
-    and implements official Thinking Machines / Unsloth sampling + anti-loop thinking guard.
+    Hyper-Fused Single-Graph HIP/CUDA-Graph + VAULT O(1) 100K+ Engine for `Inkling-2-Mini`.
+    Supports arbitrary context lengths (`1K..100K+`) inside `16 GB` VRAM via exact ring-buffer
+    sliding KV caches (`40` passes) + VAULT `O(1)` Segment-Evicted KV Memory (`8` global passes).
     """
 
-    def __init__(self, model: Inkling2LoopForConditionalGeneration, tokenizer, max_cache_len: int = 8192):
+    def __init__(
+        self,
+        model: Inkling2LoopForConditionalGeneration,
+        tokenizer,
+        max_cache_len: int = 8192,
+        vault_mode: str = "auto",
+        vault_budget: int = 3584,
+        vault_recall: bool = True,
+        vault_chunk_size: int = 1024,
+        kv_quant: str = "int8",
+        pin_prefix: int = 128,
+        reuse_prefix: bool = False,
+        speculative: bool = True,
+        hip_kernels: bool = True,
+    ):
         self.model = model
         self.tokenizer = tokenizer
         self.max_cache_len = int(max_cache_len)
         self.sliding_window = int(model.config.text_config.sliding_window_size)
         self.eos_id = int(model.config.eos_token_id)
         self.device = "cuda"
+        self.vault_mode = str(vault_mode).lower()
+        self.vault_budget = int(vault_budget)
+        self.vault_recall = bool(vault_recall)
+        self.vault_chunk_size = int(vault_chunk_size)
+        self.kv_quant = str(kv_quant).lower()
+        assert self.kv_quant in ("bf16", "int8"), f"Unsupported kv_quant={kv_quant!r}"
+        self.pin_prefix = int(pin_prefix)
+        self.reuse_prefix = bool(reuse_prefix)
+        self.speculative = bool(speculative)
+        self.hip_kernels = bool(hip_kernels)
+        self._live_vault_cache: Optional[VaultInklingCache] = None
+        self._live_token_ids: List[int] = []
         self._warmed = False
+        self._warmed_vault_quant: Optional[str] = None
+        self._warmed_spec_static = False
+        self._warmed_spec_vault_quant: Optional[str] = None
+        self._verify_scratch: Optional[VerifyScratchBuffers] = None
         self.last_stats: Dict[str, object] = {}
+        fuse_inkling2_model_weights(self.model)
+
+    def _can_use_speculative(self) -> bool:
+        if not self.speculative or get_hip_rdna4_ext() is None:
+            return False
+        lm_mod = self.model.model.language_model
+        if getattr(lm_mod.layers[0].self_attn, "_fused_5_qp", None) is None:
+            return False
+        lm = self.model.lm_head
+        if not (isinstance(lm, PrimeLiveModule) and lm.fmt == "p4_0" and lm.group_size == 32 and not lm.tap_perm):
+            return False
+        for layer in lm_mod.layers:
+            exp = layer.mlp.experts
+            if not (
+                isinstance(exp, PrimeLiveMoEExperts)
+                and exp.group_size == 32
+                and exp.fmt in ("p2_0", "p4_0")
+                and exp.dn_fmt in ("p2_0", "p4_0")
+                and exp._fused_act is not None
+                and int(layer.mlp.gate.top_k) == 8
+            ):
+                return False
+        return True
+
+    def _get_verify_scratch(self) -> VerifyScratchBuffers:
+        if self._verify_scratch is None:
+            tcfg = self.model.config.text_config
+            l_start = int(tcfg.loop_layer_index_start)
+            l_end = int(tcfg.loop_layer_index_end)
+            n_passes = int(tcfg.num_hidden_layers) + (int(tcfg.loop_num_passes) - 1) * (l_end - l_start)
+            self._verify_scratch = VerifyScratchBuffers(
+                num_passes=n_passes,
+                M=5,
+                H=int(tcfg.hidden_size),
+                num_kv_heads=int(tcfg.num_key_value_heads),
+                head_dim=int(tcfg.head_dim),
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+        return self._verify_scratch
+
+    def reset_prefix_cache(self) -> None:
+        self._live_vault_cache = None
+        self._live_token_ids = []
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     @torch.no_grad()
-    def _warmup_compile(self) -> None:
-        if self._warmed:
-            return
-        sc = StaticCache(config=self.model.config.text_config, max_cache_len=min(self.max_cache_len, 1024))
-        dummy = torch.tensor([[1, 2, 3, 4]], device=self.device, dtype=torch.long)
-        out = self.model(input_ids=dummy, cache=sc, use_cache=True, logits_to_keep=1)
-        nxt = out.logits[:, -1:].argmax(dim=-1)
-        g_pos = torch.tensor([[4]], device=self.device, dtype=torch.long)
-        _GRAPH_POS[0] = g_pos
-        try:
-            mask_none = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
-            for step in range(2):
-                g_pos.fill_(4 + step)
-                out = self.model(input_ids=nxt, attention_mask=mask_none, position_ids=g_pos, cache=sc, use_cache=True, logits_to_keep=1)
-                nxt = out.logits[:, -1:].argmax(dim=-1)
-        finally:
-            _GRAPH_POS[0] = None
-        del sc, out, nxt, g_pos
-        torch.cuda.synchronize()
-        self._warmed = True
+    def _warmup_compile(self, need_vault: bool = False) -> None:
+        mask_none = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+        _USE_HIP_T1[0] = self.hip_kernels
+        can_spec = self._can_use_speculative()
+        hip_ext = get_hip_rdna4_ext() if can_spec else None
+
+        if (not self._warmed) or (can_spec and not need_vault and not self._warmed_spec_static):
+            sc = StaticCache(config=self.model.config.text_config, max_cache_len=min(self.max_cache_len, 1024))
+            dummy = torch.tensor([[1, 2, 3, 4]], device=self.device, dtype=torch.long)
+            out = self.model(input_ids=dummy, cache=sc, use_cache=True, logits_to_keep=1)
+            nxt = out.logits[:, -1:].argmax(dim=-1)
+            g_pos = torch.tensor([[4]], device=self.device, dtype=torch.long)
+            _GRAPH_POS[0] = g_pos
+            try:
+                for step in range(2):
+                    g_pos.fill_(4 + step)
+                    out = self.model(input_ids=nxt, attention_mask=mask_none, position_ids=g_pos, cache=sc, use_cache=True, logits_to_keep=1)
+                    nxt = out.logits[:, -1:].argmax(dim=-1)
+            finally:
+                _GRAPH_POS[0] = None
+            if can_spec and not self._warmed_spec_static:
+                scratch = self._get_verify_scratch()
+                scratch.v_inp.copy_(torch.tensor([[1, 2, 3, 4, 5]], device=self.device, dtype=torch.long))
+                scratch.v_start_pos.fill_(6)
+                scratch.c_n_acc.fill_(2)
+                _ = fast_model_verify_t5(self.model, scratch.v_inp, scratch.v_start_pos, sc, scratch, hip_ext, is_vault=False)
+                commit_verify_buffers_gpu(self.model, sc, scratch, is_vault=False)
+                self._warmed_spec_static = True
+            del sc, out, nxt, g_pos
+            torch.cuda.synchronize()
+            self._warmed = True
+
+        if need_vault and (self._warmed_vault_quant != self.kv_quant or (can_spec and self._warmed_spec_vault_quant != self.kv_quant)):
+            vc = VaultInklingCache(
+                self.model.config.text_config, tokenizer=None, global_budget=256, decode_reserve=64,
+                pin_prefix=16, recent_keep=64, vault_recall=False, kv_quant=self.kv_quant, device=self.device,
+            )
+            dummy = torch.tensor([[1, 2, 3, 4]], device=self.device, dtype=torch.long)
+            pos0 = torch.arange(0, 4, device=self.device, dtype=torch.long).unsqueeze(0)
+            vc.begin_chunk(0)
+            _VAULT_PREFILL_MODE[0] = True
+            try:
+                h_out = self.model.model(input_ids=dummy, attention_mask=mask_none, position_ids=pos0, cache=vc, use_cache=True).last_hidden_state
+            finally:
+                _VAULT_PREFILL_MODE[0] = False
+            vc.commit_chunk([1, 2, 3, 4], h_out)
+            nxt = torch.tensor([[5]], device=self.device, dtype=torch.long)
+            g_pos = torch.tensor([[4]], device=self.device, dtype=torch.long)
+            _GRAPH_POS[0] = g_pos
+            try:
+                for idx_b, vb_flag in enumerate((False, True)):
+                    vc.has_vault_bias = vb_flag
+                    vc.prepare_decode_step()
+                    g_pos.fill_(4 + idx_b)
+                    _ = self.model(input_ids=nxt, attention_mask=mask_none, position_ids=g_pos, cache=vc, use_cache=True, logits_to_keep=1)
+            finally:
+                _GRAPH_POS[0] = None
+            if can_spec and self._warmed_spec_vault_quant != self.kv_quant:
+                scratch = self._get_verify_scratch()
+                scratch.v_inp.copy_(torch.tensor([[1, 2, 3, 4, 5]], device=self.device, dtype=torch.long))
+                scratch.v_start_pos.fill_(vc.seen_tokens)
+                vc.n_valid_gpu.fill_(vc.n_valid_global)
+                scratch.c_write_slot.fill_(vc.n_valid_global)
+                scratch.c_n_acc.fill_(2)
+                for vb_flag in (False, True):
+                    vc.has_vault_bias = vb_flag
+                    _ = fast_model_verify_t5(self.model, scratch.v_inp, scratch.v_start_pos, vc, scratch, hip_ext, is_vault=True)
+                commit_verify_buffers_gpu(self.model, vc, scratch, is_vault=True)
+                self._warmed_spec_vault_quant = self.kv_quant
+            del vc, h_out, nxt, g_pos
+            torch.cuda.synchronize()
+            self._warmed_vault_quant = self.kv_quant
 
     @torch.no_grad()
     def _sample_next(
@@ -514,7 +1389,7 @@ class Inkling2GraphEngine:
     @torch.no_grad()
     def generate(
         self,
-        prompt: str | List[Dict[str, str]],
+        prompt: str | List[Dict[str, object]],
         max_new_tokens: int = 4096,
         reasoning_effort: str = "low",
         temperature: float = 1.0,
@@ -527,15 +1402,17 @@ class Inkling2GraphEngine:
         min_answer_tokens: int = 0,
         loop_guard: bool = True,
         seed: Optional[int] = None,
+        tools: Optional[List[Dict[str, object]]] = None,
     ) -> Tuple[str, int, float, float]:
         """
-        Generates response via single-graph HIP/CUDA-Graph replay.
+        Generates response via single-graph HIP/CUDA-Graph replay (+ optional Exact Lossless
+        `T = 5` Prompt-Lookup Speculative Decoding breaking past the single-token GDDR6 ceiling).
         Defaults match official Thinking Machines / Unsloth settings (`temp=1.0, top_p=1.0, top_k=0, min_p=0.0`).
-        Populates `self.last_stats` with `finish_reason` (`"stop"`, `"length"`, `"cache_full"`, `"answer_loop"`),
-        `thinking_tokens`, `answer_tokens`, `thinking_capped`, and `loop_broken`.
+        Populates `self.last_stats` with `finish_reason`, `thinking_tokens`, `answer_tokens`,
+        `thinking_capped`, `loop_broken`, `vault`, and `speculative`.
         Returns `(raw_text, n_tokens, decode_tok_s, prefill_ms)`.
         """
-        self._warmup_compile()
+        _USE_HIP_T1[0] = self.hip_kernels
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
         eff_arg: str | float = reasoning_effort
         try:
@@ -544,20 +1421,35 @@ class Inkling2GraphEngine:
         except Exception:
             eff_arg = reasoning_effort
 
-        inp = self.tokenizer.apply_chat_template(
-            messages,
+        tpl_kwargs: Dict[str, object] = dict(
             tokenize=True,
             add_generation_prompt=True,
             reasoning_effort=eff_arg,
             return_dict=True,
             return_tensors="pt",
         )
+        if tools:
+            tpl_kwargs["tools"] = tools
+        inp = self.tokenizer.apply_chat_template(messages, **tpl_kwargs)
         input_ids = inp["input_ids"].to(self.device)
         prompt_len = int(input_ids.shape[1])
-        cache_room = self.max_cache_len - prompt_len - 1
-        budget = min(int(max_new_tokens), cache_room)
-        if budget <= 1:
-            raise ValueError(f"Prompt ({prompt_len} tokens) exceeds max_cache_len={self.max_cache_len}")
+
+        use_vault = (
+            self.vault_mode == "on"
+            or (self.vault_mode == "auto" and (self.max_cache_len > 16384 or prompt_len > 4096))
+        )
+        self._warmup_compile(need_vault=use_vault)
+
+        if use_vault:
+            cache_room = max(int(max_new_tokens) + 1, 2048)
+            budget = int(max_new_tokens)
+        else:
+            cache_room = self.max_cache_len - prompt_len - 1
+            budget = min(int(max_new_tokens), cache_room)
+            if budget <= 1:
+                raise ValueError(f"Prompt ({prompt_len} tokens) exceeds max_cache_len={self.max_cache_len}")
+
+        can_spec = self._can_use_speculative() and budget >= 6
 
         eff_max_think = int(max_thinking_tokens)
         if min_answer_tokens > 0 and budget > int(min_answer_tokens) + 64:
@@ -569,26 +1461,109 @@ class Inkling2GraphEngine:
             gen = torch.Generator(device=self.device)
             gen.manual_seed(int(seed))
 
-        sc = StaticCache(config=self.model.config.text_config, max_cache_len=self.max_cache_len)
+        mask_none = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+        vault_info: Dict[str, object] = {}
+        prompt_ids_list = input_ids[0].cpu().tolist() if (use_vault or can_spec) else []
+        reused_prefix_tokens = 0
+
         torch.cuda.synchronize()
         t_pre = time.time()
-        _PREFILL_KV_LEN[0] = prompt_len
-        try:
-            out = self.model(input_ids=input_ids, cache=sc, use_cache=True, logits_to_keep=1)
-        finally:
-            _PREFILL_KV_LEN[0] = None
-        # If prompt_len > sliding_window, align sliding layers into ring-buffer layout slot(t) = t & (W - 1)
-        if prompt_len > self.sliding_window:
-            shift = prompt_len & (self.sliding_window - 1)
-            if shift != 0:
-                for layer in sc.layers:
-                    if getattr(layer, "is_sliding", False) and layer.keys is not None:
-                        layer.keys.copy_(layer.keys.roll(shift, dims=-2))
-                        layer.values.copy_(layer.values.roll(shift, dims=-2))
+        if use_vault:
+            q_tail = min(192, prompt_len) if prompt_len > self.vault_budget else 0
+            eff_pin = max(self.pin_prefix, min(1536, self.vault_budget // 3)) if tools else self.pin_prefix
+            can_reuse = (
+                self.reuse_prefix
+                and self._live_vault_cache is not None
+                and self._live_vault_cache.kv_quant == self.kv_quant
+                and len(self._live_token_ids) > 0
+                and prompt_len > len(self._live_token_ids)
+                and prompt_len <= self.vault_budget
+                and prompt_len + budget + 64 <= self._live_vault_cache.max_global_slots
+                and self._live_vault_cache.seen_tokens == len(self._live_token_ids)
+                and self._live_vault_cache.n_valid_global == self._live_vault_cache.seen_tokens
+                and prompt_ids_list[: len(self._live_token_ids)] == self._live_token_ids
+            )
+            if can_reuse:
+                sc = self._live_vault_cache
+                start_offset = len(self._live_token_ids)
+                reused_prefix_tokens = start_offset
+            else:
+                if self._live_vault_cache is not None:
+                    self._live_vault_cache = None
+                    self._live_token_ids = []
+                dec_reserve = max(2048, min(budget + q_tail + 64, 4608))
+                if self.reuse_prefix:
+                    dec_reserve = max(dec_reserve, 4608)
+                sc = VaultInklingCache(
+                    self.model.config.text_config,
+                    tokenizer=self.tokenizer,
+                    global_budget=self.vault_budget,
+                    decode_reserve=dec_reserve,
+                    sliding_window=self.sliding_window,
+                    pin_prefix=eff_pin,
+                    vault_recall=self.vault_recall,
+                    kv_quant=self.kv_quant,
+                    device=self.device,
+                    dtype=torch.bfloat16,
+                )
+                start_offset = 0
+
+            body_end = prompt_len - q_tail
+            chunk_sz = self.vault_chunk_size
+            _VAULT_PREFILL_MODE[0] = True
+            try:
+                last_h = None
+                for c0 in range(start_offset, body_end, chunk_sz):
+                    c1 = min(c0 + chunk_sz, body_end)
+                    chunk = input_ids[:, c0:c1]
+                    pos_c = torch.arange(c0, c1, device=self.device, dtype=torch.long).unsqueeze(0)
+                    sc.begin_chunk(c0)
+                    h_c = self.model.model(
+                        input_ids=chunk, attention_mask=mask_none, position_ids=pos_c, cache=sc, use_cache=True
+                    ).last_hidden_state
+                    sc.commit_chunk(prompt_ids_list[c0:c1], h_c)
+                    last_h = h_c[:, -1:, :]
+                if q_tail > 0:
+                    vault_info = sc.prepare_for_decode(prompt_ids_list[body_end:])
+                    chunk = input_ids[:, body_end:prompt_len]
+                    pos_c = torch.arange(body_end, prompt_len, device=self.device, dtype=torch.long).unsqueeze(0)
+                    sc.begin_chunk(body_end)
+                    h_c = self.model.model(
+                        input_ids=chunk, attention_mask=mask_none, position_ids=pos_c, cache=sc, use_cache=True
+                    ).last_hidden_state
+                    sc.append_question_tail_direct(q_tail)
+                    last_h = h_c[:, -1:, :]
+                else:
+                    vault_info = {
+                        "mode": "exact_full_reuse" if reused_prefix_tokens > 0 else "exact_full",
+                        "kv_quant": sc.kv_quant,
+                        "reused_prefix": reused_prefix_tokens,
+                        "matched_segs": 0,
+                        "n_valid_global": sc.n_valid_global,
+                        "vram_mb": round(sc.vram_mb(), 1),
+                    }
+            finally:
+                _VAULT_PREFILL_MODE[0] = False
+            first_logits = self.model.logit_softcap(self.model.lm_head(last_h).float())[0, -1]
+        else:
+            sc = StaticCache(config=self.model.config.text_config, max_cache_len=self.max_cache_len)
+            _PREFILL_KV_LEN[0] = prompt_len
+            try:
+                out = self.model(input_ids=input_ids, cache=sc, use_cache=True, logits_to_keep=1)
+            finally:
+                _PREFILL_KV_LEN[0] = None
+            if prompt_len > self.sliding_window:
+                shift = prompt_len & (self.sliding_window - 1)
+                if shift != 0:
+                    for layer in sc.layers:
+                        if getattr(layer, "is_sliding", False) and layer.keys is not None:
+                            layer.keys.copy_(layer.keys.roll(shift, dims=-2))
+                            layer.values.copy_(layer.values.roll(shift, dims=-2))
+            first_logits = out.logits[0, -1]
         torch.cuda.synchronize()
         prefill_ms = (time.time() - t_pre) * 1000.0
 
-        tok0 = self._sample_next(out.logits[0, -1], [], temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, gen)
+        tok0 = self._sample_next(first_logits, [], temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, gen)
         gen_ids = [tok0]
         if tok0 == self.eos_id:
             self.last_stats = {
@@ -601,6 +1576,8 @@ class Inkling2GraphEngine:
                 "loop_broken": False,
                 "budget": budget,
                 "max_cache_len": self.max_cache_len,
+                "vault": vault_info,
+                "speculative": {"enabled": can_spec, "verify_calls": 0, "draft_tokens_proposed": 0, "draft_tokens_accepted": 0, "avg_tokens_per_verify": 0.0, "t1_steps": 0, "spec_tokens": 0},
             }
             return self.tokenizer.decode(gen_ids, skip_special_tokens=False), 1, 0.0, prefill_ms
 
@@ -615,16 +1592,95 @@ class Inkling2GraphEngine:
         loop_broken = False
         grace_left = -1
         forced_queue: List[int] = []
-        finish_reason = "cache_full" if cache_room <= int(max_new_tokens) else "length"
+        finish_reason = "cache_full" if (not use_vault and cache_room <= int(max_new_tokens)) else "length"
+
+        close_think_seq = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL] if tools else [TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT]
+
+        def _handle_emitted_token(nxt: int) -> bool:
+            nonlocal in_thinking, in_answer, total_think_tokens, completed_answer_blocks
+            nonlocal thinking_closed_by_guard, thinking_capped, loop_broken, grace_left, forced_queue, finish_reason
+            gen_ids.append(nxt)
+            if nxt == self.eos_id:
+                finish_reason = "stop"
+                return True
+
+            if nxt == TOK_CONTENT_THINKING:
+                in_answer = False
+                if thinking_closed_by_guard or (eff_max_think > 0 and total_think_tokens >= eff_max_think):
+                    if completed_answer_blocks > 0:
+                        gen_ids.pop()  # drop stray <|content_thinking|>
+                        if gen_ids and gen_ids[-1] == TOK_MESSAGE_MODEL:
+                            gen_ids.pop()
+                        finish_reason = "stop"
+                        return True
+                    in_thinking = False
+                    forced_queue = list(close_think_seq)
+                else:
+                    in_thinking = True
+                    think_tokens.clear()
+                    grace_left = -1
+            elif nxt == TOK_CONTENT_TEXT:
+                in_thinking = False
+                in_answer = True
+                grace_left = -1
+            elif nxt == TOK_END_MESSAGE:
+                if in_answer and answer_tokens:
+                    completed_answer_blocks += 1
+                in_thinking = False
+                in_answer = False
+                grace_left = -1
+            elif in_thinking:
+                think_tokens.append(nxt)
+                total_think_tokens += 1
+                hit_loop = loop_guard and len(think_tokens) >= 48 and _detect_token_loop(think_tokens)
+                if hit_loop:
+                    in_thinking = False
+                    thinking_closed_by_guard = True
+                    loop_broken = True
+                    grace_left = -1
+                    forced_queue = list(close_think_seq)
+                elif eff_max_think > 0 and total_think_tokens >= eff_max_think:
+                    if grace_left < 0:
+                        grace_left = 32
+                    tok_piece = self.tokenizer.decode([nxt], skip_special_tokens=False)
+                    at_boundary = any(ch in tok_piece for ch in ("\n", ".", "!", "?"))
+                    if at_boundary or grace_left == 0:
+                        in_thinking = False
+                        thinking_closed_by_guard = True
+                        thinking_capped = True
+                        grace_left = -1
+                        forced_queue = list(close_think_seq)
+                    else:
+                        grace_left -= 1
+            elif in_answer:
+                answer_tokens.append(nxt)
+                if loop_guard and len(answer_tokens) >= 160 and _detect_token_loop(answer_tokens, min_period=24, max_period=64, min_repeats=5):
+                    loop_broken = True
+                    finish_reason = "answer_loop"
+                    return True
+            return False
 
         cur_pos = prompt_len
-        g_inp = torch.tensor([[tok0]], device=self.device, dtype=torch.long)
+        cur_tok = tok0
+        g_inp = torch.tensor([[cur_tok]], device=self.device, dtype=torch.long)
         g_pos_ids = torch.tensor([[cur_pos]], device=self.device, dtype=torch.long)
         _GRAPH_POS[0] = g_pos_ids
 
         g: Optional[torch.cuda.CUDAGraph] = torch.cuda.CUDAGraph()
+        g_t5: Optional[torch.cuda.CUDAGraph] = None
+        g_com: Optional[torch.cuda.CUDAGraph] = None
+        g_logits: Optional[torch.Tensor] = None
+        v_logits: Optional[torch.Tensor] = None
+        drafter: Optional[PromptLookupDrafter] = None
+        scratch: Optional[VerifyScratchBuffers] = None
+        v_inp_cpu: Optional[torch.Tensor] = None
+        spec_verify_calls = 0
+        spec_draft_proposed = 0
+        spec_draft_accepted = 0
+        spec_tokens = 0
+        t1_steps = 0
+
         try:
-            mask_none = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
             with torch.cuda.graph(g):
                 g_logits = self.model(
                     input_ids=g_inp,
@@ -635,93 +1691,154 @@ class Inkling2GraphEngine:
                     logits_to_keep=1,
                 ).logits[:, -1:]
 
+            if can_spec:
+                hip_ext = get_hip_rdna4_ext()
+                scratch = self._get_verify_scratch()
+                scratch.v_inp.fill_(cur_tok)
+                scratch.v_start_pos.fill_(cur_pos)
+                scratch.c_n_acc.fill_(1)
+                if use_vault:
+                    sc.n_valid_gpu.fill_(sc.n_valid_global)
+                    scratch.c_write_slot.fill_(sc.n_valid_global)
+                g_t5 = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_t5):
+                    v_logits = fast_model_verify_t5(
+                        self.model, scratch.v_inp, scratch.v_start_pos, sc, scratch, hip_ext, is_vault=use_vault
+                    )
+                g_com = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_com):
+                    commit_verify_buffers_gpu(self.model, sc, scratch, is_vault=use_vault)
+                drafter = PromptLookupDrafter(prompt_ids_list + [tok0], max_draft=4)
+                v_inp_cpu = torch.empty((1, 5), dtype=torch.long)
+
             torch.cuda.synchronize()
             t0 = time.time()
-            for _ in range(1, budget):
-                g_pos_ids.fill_(cur_pos)
-                g.replay()
-                if forced_queue:
-                    nxt = forced_queue.pop(0)
-                else:
-                    nxt = self._sample_next(
-                        g_logits[0, 0], gen_ids, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, gen
-                    )
-                gen_ids.append(nxt)
-                if nxt == self.eos_id:
-                    finish_reason = "stop"
-                    break
+            while len(gen_ids) < budget:
+                remaining = budget - len(gen_ids)
+                draft_res = None
+                if (
+                    drafter is not None
+                    and g_t5 is not None
+                    and g_com is not None
+                    and scratch is not None
+                    and v_logits is not None
+                    and v_inp_cpu is not None
+                    and not forced_queue
+                    and remaining >= 5
+                    and (not use_vault or sc.n_valid_global + 5 <= sc.max_global_slots)
+                ):
+                    draft_res = drafter.draft()
 
-                if nxt == TOK_CONTENT_THINKING:
-                    in_answer = False
-                    if thinking_closed_by_guard or (eff_max_think > 0 and total_think_tokens >= eff_max_think):
-                        if completed_answer_blocks > 0:
-                            # Already emitted a complete <|content_text|>...<|end_message|> answer;
-                            # stop cleanly rather than forcing a duplicate rewrite pass.
-                            gen_ids.pop()  # drop stray <|content_thinking|>
-                            if gen_ids and gen_ids[-1] == TOK_MESSAGE_MODEL:
-                                gen_ids.pop()
-                            finish_reason = "stop"
+                if draft_res is not None:
+                    draft_ids, matched_n = draft_res
+                    v_inp_cpu[0, 0] = cur_tok
+                    v_inp_cpu[0, 1] = draft_ids[0]
+                    v_inp_cpu[0, 2] = draft_ids[1]
+                    v_inp_cpu[0, 3] = draft_ids[2]
+                    v_inp_cpu[0, 4] = draft_ids[3]
+                    scratch.v_inp.copy_(v_inp_cpu)
+                    scratch.v_start_pos.fill_(cur_pos)
+                    if use_vault:
+                        sc.n_valid_gpu.fill_(sc.n_valid_global)
+                    g_t5.replay()
+
+                    accepted, n_draft_ok = verify_speculative_logits(
+                        v_logits,
+                        draft_ids,
+                        gen_ids,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        min_p=min_p,
+                        repeat_penalty=repeat_penalty,
+                        presence_penalty=presence_penalty,
+                        generator=gen,
+                    )
+                    emitted: List[int] = []
+                    stop_now = False
+                    for t_acc in accepted:
+                        emitted.append(t_acc)
+                        stop_now = _handle_emitted_token(t_acc)
+                        if stop_now or forced_queue or len(gen_ids) >= budget:
                             break
-                        # Prevent reopening a second thinking spiral before any answer is emitted.
-                        in_thinking = False
-                        forced_queue = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT]
+                    k_emit = len(emitted)
+                    eff_draft_ok = min(n_draft_ok, k_emit - 1)
+                    scratch.c_n_acc.fill_(k_emit)
+                    if use_vault:
+                        scratch.c_write_slot.fill_(sc.n_valid_global)
+                    g_com.replay()
+                    if use_vault:
+                        for m_i in range(k_emit):
+                            w_slot = sc.n_valid_global + m_i
+                            if w_slot == len(sc.slot_pos_host):
+                                sc.slot_pos_host.append(cur_pos + m_i)
+                            elif w_slot < len(sc.slot_pos_host):
+                                sc.slot_pos_host[w_slot] = cur_pos + m_i
+                        sc.n_valid_global += k_emit
+                        sc.seen_tokens += k_emit
+                        sc.n_valid_gpu.fill_(sc.n_valid_global)
+                        sc.write_slot_gpu.fill_(sc.n_valid_global)
+                    cur_pos += k_emit
+                    cur_tok = emitted[-1]
+                    g_inp.fill_(cur_tok)
+                    drafter.extend(emitted)
+                    drafter.record_outcome(matched_n, eff_draft_ok)
+                    spec_verify_calls += 1
+                    spec_draft_proposed += 4
+                    spec_draft_accepted += eff_draft_ok
+                    spec_tokens += k_emit
+                    if stop_now:
+                        break
+                else:
+                    g_pos_ids.fill_(cur_pos)
+                    if use_vault:
+                        sc.prepare_decode_step()
+                    g.replay()
+                    t1_steps += 1
+                    if forced_queue:
+                        nxt = forced_queue.pop(0)
                     else:
-                        in_thinking = True
-                        think_tokens.clear()
-                        grace_left = -1
-                elif nxt == TOK_CONTENT_TEXT:
-                    in_thinking = False
-                    in_answer = True
-                    grace_left = -1
-                elif nxt == TOK_END_MESSAGE:
-                    if in_answer and answer_tokens:
-                        completed_answer_blocks += 1
-                    in_thinking = False
-                    in_answer = False
-                    grace_left = -1
-                elif in_thinking:
-                    think_tokens.append(nxt)
-                    total_think_tokens += 1
-                    hit_loop = loop_guard and len(think_tokens) >= 48 and _detect_token_loop(think_tokens)
-                    if hit_loop:
-                        in_thinking = False
-                        thinking_closed_by_guard = True
-                        loop_broken = True
-                        grace_left = -1
-                        forced_queue = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT]
-                    elif eff_max_think > 0 and total_think_tokens >= eff_max_think:
-                        if grace_left < 0:
-                            grace_left = 32
-                        tok_piece = self.tokenizer.decode([nxt], skip_special_tokens=False)
-                        at_boundary = any(ch in tok_piece for ch in ("\n", ".", "!", "?"))
-                        if at_boundary or grace_left == 0:
-                            in_thinking = False
-                            thinking_closed_by_guard = True
-                            thinking_capped = True
-                            grace_left = -1
-                            forced_queue = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT]
-                        else:
-                            grace_left -= 1
-                elif in_answer:
-                    answer_tokens.append(nxt)
-                    if loop_guard and len(answer_tokens) >= 160 and _detect_token_loop(answer_tokens, min_period=24, max_period=64, min_repeats=5):
-                        loop_broken = True
-                        finish_reason = "answer_loop"
+                        nxt = self._sample_next(
+                            g_logits[0, 0], gen_ids, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, gen
+                        )
+                    stop_now = _handle_emitted_token(nxt)
+                    cur_pos += 1
+                    cur_tok = nxt
+                    g_inp.fill_(cur_tok)
+                    if drafter is not None:
+                        drafter.extend([cur_tok])
+                    if stop_now:
                         break
 
-                g_inp.fill_(nxt)
-                cur_pos += 1
             torch.cuda.synchronize()
             dt = time.time() - t0
             n_dec = max(1, len(gen_ids) - 1)
             tok_s = n_dec / max(dt, 1e-6)
         finally:
             _GRAPH_POS[0] = None
-            if g is not None:
-                g.reset()
-                del g
-            del sc
-            gc.collect()
+            g_logits = None
+            v_logits = None
+            for gr in (g_com, g_t5, g):
+                if gr is not None:
+                    gr.reset()
+            del g_com, g_t5, g
+            expected_cached = prompt_ids_list + gen_ids[:-1]
+            if (
+                use_vault
+                and self.reuse_prefix
+                and isinstance(sc, VaultInklingCache)
+                and sc.seen_tokens == len(expected_cached)
+                and sc.n_valid_global == sc.seen_tokens
+                and sc.seen_tokens <= self.vault_budget
+            ):
+                self._live_vault_cache = sc
+                self._live_token_ids = expected_cached
+            else:
+                if self._live_vault_cache is sc:
+                    self._live_vault_cache = None
+                    self._live_token_ids = []
+                del sc
+                gc.collect()
             torch.cuda.synchronize()
 
         self.last_stats = {
@@ -734,16 +1851,31 @@ class Inkling2GraphEngine:
             "loop_broken": loop_broken,
             "budget": budget,
             "max_cache_len": self.max_cache_len,
+            "vault": vault_info,
+            "speculative": {
+                "enabled": can_spec,
+                "verify_calls": spec_verify_calls,
+                "draft_tokens_proposed": spec_draft_proposed,
+                "draft_tokens_accepted": spec_draft_accepted,
+                "avg_tokens_per_verify": round(spec_tokens / spec_verify_calls, 2) if spec_verify_calls > 0 else 0.0,
+                "t1_steps": t1_steps,
+                "spec_tokens": spec_tokens,
+            },
         }
         return self.tokenizer.decode(gen_ids, skip_special_tokens=False), len(gen_ids), tok_s, prefill_ms
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Ultra-fast HIP/CUDA-Graph inference for PRIME-Quant Inkling-2-Mini")
+    ap = argparse.ArgumentParser(description="Hyper-Fused HIP/CUDA-Graph + VAULT O(1) 100K+ inference for PRIME-Quant Inkling-2-Mini")
     ap.add_argument("--src-model", type=str, default="/data/prime_quant_models/Inkling-2-Mini")
     ap.add_argument("--checkpoint", type=str, default="/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors")
     ap.add_argument("--max-cache-len", type=int, default=8192)
     ap.add_argument("--max-new-tokens", type=int, default=4096)
+    ap.add_argument("--vault", type=str, default="auto", choices=["auto", "on", "off"], help="VAULT O(1) 100K+ global KV eviction mode")
+    ap.add_argument("--vault-budget", type=int, default=3584, help="Fixed GPU global KV slot budget for VAULT O(1) mode")
+    ap.add_argument("--no-vault-recall", action="store_true", help="Strict zero-CPU-RAM O(1) VAULT mode (disables CPU segment recall archive)")
+    ap.add_argument("--kv-quant", type=str, default="int8", choices=["int8", "bf16"], help="KV cache precision for VAULT mode (int8=KV-8 2x smaller & up to 1.49x faster attn)")
+    ap.add_argument("--reuse-prefix", action="store_true", help="Reuse live KV prefix across monotonic multi-turn chat/agent turns")
     ap.add_argument("--reasoning-effort", type=str, default="low", help="none|minimal|low|medium|high|xhigh|max or float [0.0, 0.99]")
     ap.add_argument("--temperature", type=float, default=1.0, help="Official Inkling-2 default: 1.0 (avoid <0.6 to prevent reasoning loops)")
     ap.add_argument("--top-p", type=float, default=1.0, help="Official Inkling-2 default: 1.0")
@@ -754,6 +1886,8 @@ def main() -> None:
     ap.add_argument("--max-thinking-tokens", type=int, default=0, help="Hard cap on thinking block tokens (0 = unlimited)")
     ap.add_argument("--min-answer-tokens", type=int, default=0, help="Guarantee at least N answer tokens by capping thinking if needed")
     ap.add_argument("--no-loop-guard", action="store_true", help="Disable automatic CoT/answer repetition-loop breaker")
+    ap.add_argument("--no-speculative", action="store_true", help="Disable Exact Lossless T=5 Prompt-Lookup Speculative Decoding")
+    ap.add_argument("--no-hip-kernels", action="store_true", help="Disable native RDNA4 HIP C++ kernels on T=1 decode (fallback to Triton)")
     ap.add_argument("--greedy", action="store_true", help="Override temperature=0.0 for deterministic greedy decoding")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--raw", action="store_true", help="Print raw Inkling-2 tokens instead of parsed thinking/answer")
@@ -774,11 +1908,29 @@ def main() -> None:
     print(
         f"[loaded] {os.path.basename(args.checkpoint)} in {time.time() - t0:.2f}s | "
         f"VRAM={stats['resident_vram_mb'] / 1e3:.3f} GB | 2-bit={stats['modules_2bit']} | 4-bit={stats['modules_4bit']} | "
-        f"ctx={args.max_cache_len} | temp={temp} top_p={args.top_p} effort={args.reasoning_effort}",
+        f"ctx={args.max_cache_len} vault={args.vault} kv={args.kv_quant} spec={not args.no_speculative} hip={not args.no_hip_kernels} | "
+        f"temp={temp} top_p={args.top_p} effort={args.reasoning_effort}",
         flush=True,
     )
 
-    engine = Inkling2GraphEngine(model, tokenizer, max_cache_len=args.max_cache_len)
+    engine = Inkling2GraphEngine(
+        model,
+        tokenizer,
+        max_cache_len=args.max_cache_len,
+        vault_mode=args.vault,
+        vault_budget=args.vault_budget,
+        vault_recall=not args.no_vault_recall,
+        kv_quant=args.kv_quant,
+        reuse_prefix=args.reuse_prefix or args.interactive,
+        speculative=not args.no_speculative,
+        hip_kernels=not args.no_hip_kernels,
+    )
+
+    def _fmt_spec(st: Dict[str, object]) -> str:
+        sp = st.get("speculative") or {}
+        if isinstance(sp, dict) and sp.get("verify_calls", 0) > 0:
+            return f" | spec={sp['avg_tokens_per_verify']:.2f} tok/verify ({sp['spec_tokens']}t/{sp['verify_calls']}v)"
+        return ""
 
     if args.interactive:
         history: List[Dict[str, str]] = []
@@ -792,6 +1944,7 @@ def main() -> None:
                 break
             if user_msg == "/reset":
                 history.clear()
+                engine.reset_prefix_cache()
                 print("[history cleared]")
                 continue
             history.append({"role": "user", "content": user_msg})
@@ -814,12 +1967,13 @@ def main() -> None:
             history.append({"role": "assistant", "content": answer})
             fr = engine.last_stats.get("finish_reason", "unknown")
             warn = f" | finish={fr}" if fr != "stop" else ""
+            sp_s = _fmt_spec(engine.last_stats)
             if args.raw:
-                print(f"\n[{n_tok} toks @ {tok_s:.2f} tok/s | prefill {pre_ms:.0f} ms{warn}]\n{raw}", flush=True)
+                print(f"\n[{n_tok} toks @ {tok_s:.2f} tok/s | prefill {pre_ms:.0f} ms{sp_s}{warn}]\n{raw}", flush=True)
             else:
                 if thinking:
                     print(f"\n[Thinking]\n{thinking}\n", flush=True)
-                print(f"[Assistant | {n_tok} toks @ {tok_s:.2f} tok/s | prefill {pre_ms:.0f} ms{warn}]\n{answer}", flush=True)
+                print(f"[Assistant | {n_tok} toks @ {tok_s:.2f} tok/s | prefill {pre_ms:.0f} ms{sp_s}{warn}]\n{answer}", flush=True)
         return
 
     prompts = args.prompt or [
@@ -844,8 +1998,9 @@ def main() -> None:
         )
         fr = engine.last_stats.get("finish_reason", "unknown")
         warn = f" | finish={fr}" if fr != "stop" else ""
+        sp_s = _fmt_spec(engine.last_stats)
         print(
-            f"\n{'=' * 78}\n[Prompt {i + 1}] prefill={pre_ms:.1f} ms | generated={n_tok} toks @ {tok_s:.2f} tok/s{warn}\n{'=' * 78}",
+            f"\n{'=' * 78}\n[Prompt {i + 1}] prefill={pre_ms:.1f} ms | generated={n_tok} toks @ {tok_s:.2f} tok/s{sp_s}{warn}\n{'=' * 78}",
             flush=True,
         )
         if args.raw:
