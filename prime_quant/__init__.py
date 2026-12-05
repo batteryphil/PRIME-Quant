@@ -51,9 +51,12 @@ from .scratch_train import (
     PrimeScratchLinear,
 )
 from .transforms import (
+    apply_mha_vo_gha,
     apply_mha_vo_hadamard,
     apply_swiglu_up_down_balance,
     build_hadamard_f64,
+    build_signed_perm_hadamard_f64,
+    find_greedy_hadamard_alignment,
 )
 
 __all__ = [
@@ -81,7 +84,10 @@ __all__ = [
     "unpack_p4_u8",
     "encode_q2_g32_fast",
     "build_hadamard_f64",
+    "build_signed_perm_hadamard_f64",
+    "find_greedy_hadamard_alignment",
     "apply_mha_vo_hadamard",
+    "apply_mha_vo_gha",
     "apply_swiglu_up_down_balance",
     "gptq_quantize_prime",
     "prepare_gptq_hessian",
