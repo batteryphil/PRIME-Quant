@@ -567,6 +567,77 @@ void o_proj_conv_res_t1_kernel(
     }}
 }}
 
+// ---- 3b. T=1 ULTRA-FUSED O_proj (P2_G32 fdot2) + PostAttn ShortConv1d (FP32 or BF16 state!) + Residual / BS Append ----
+template <int WAVES, int W_G, bool ADD_RES, bool WRITE_BS, bool BRES_FP32, bool CONV_FP32>
+__global__ __launch_bounds__(WAVES * 32)
+void o_proj_conv_res_t1_p2_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t*  __restrict__ qp,
+    const __half*   __restrict__ df,
+    void*           __restrict__ conv_st_ptr,
+    const float*    __restrict__ conv_w,
+    const void*     __restrict__ bres_ptr,
+    uint16_t*       __restrict__ bs_dst_bf16,
+    float*          __restrict__ out_fp32,
+    int H_dim, int n_groups, float inv_sqrt5
+) {{
+    __shared__ uint32_t l_p2_lo[256];
+    __shared__ uint32_t l_p2_hi[256];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 256; i += WAVES * 32) {{
+        l_p2_lo[i] = c_p2_h2_lo[i];
+        l_p2_hi[i] = c_p2_h2_hi[i];
+    }}
+    __syncthreads();
+
+    constexpr int SWPB = (WAVES * 32) / W_G;
+    const int r0 = (blockIdx.x * SWPB + (tid / W_G)) * 2;
+    const int gl = tid & (W_G - 1);
+    if (r0 >= H_dim) return;
+
+    const int64_t pack_cols = (int64_t)n_groups * 8;
+    const int r1 = (r0 + 1 < H_dim) ? (r0 + 1) : (H_dim - 1);
+    float acc[2] = {{0.0f, 0.0f}};
+    for (int g = gl; g < n_groups; g += W_G) {{
+        _Float16_2 xh[16];
+        load_x_f16x2(x_bf16, g, xh);
+        acc[0] = fmaf(dot_p2_fdot2_lds(reinterpret_cast<const uint2*>(qp + (int64_t)r0 * pack_cols)[g], xh, l_p2_lo, l_p2_hi), __half2float(df[(int64_t)r0 * n_groups + g]), acc[0]);
+        acc[1] = fmaf(dot_p2_fdot2_lds(reinterpret_cast<const uint2*>(qp + (int64_t)r1 * pack_cols)[g], xh, l_p2_lo, l_p2_hi), __half2float(df[(int64_t)r1 * n_groups + g]), acc[1]);
+    }}
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {{
+        float v = subwave_sum<W_G>(acc[i]);
+        int r = r0 + i;
+        if (gl == 0 && r < H_dim) {{
+            float x_f = bf16_to_f32(f32_to_bf16(v));
+            const int64_t base = (int64_t)r * 4;
+            float s0, s1, s2;
+            if constexpr (CONV_FP32) {{
+                float* cs = reinterpret_cast<float*>(conv_st_ptr);
+                s0 = cs[base + 1]; s1 = cs[base + 2]; s2 = cs[base + 3];
+                cs[base + 0] = s0; cs[base + 1] = s1; cs[base + 2] = s2; cs[base + 3] = x_f;
+            }} else {{
+                uint16_t* cs = reinterpret_cast<uint16_t*>(conv_st_ptr);
+                s0 = bf16_to_f32(cs[base + 1]); s1 = bf16_to_f32(cs[base + 2]); s2 = bf16_to_f32(cs[base + 3]);
+                cs[base + 0] = f32_to_bf16(s0); cs[base + 1] = f32_to_bf16(s1); cs[base + 2] = f32_to_bf16(s2); cs[base + 3] = f32_to_bf16(x_f);
+            }}
+            float dot_c = s0 * conv_w[base + 0] + s1 * conv_w[base + 1] + s2 * conv_w[base + 2] + x_f * conv_w[base + 3];
+            float conv_out = bf16_to_f32(f32_to_bf16((dot_c + x_f) * inv_sqrt5));
+            if constexpr (ADD_RES) {{
+                float bv = BRES_FP32 ? reinterpret_cast<const float*>(bres_ptr)[r]
+                                     : bf16_to_f32(reinterpret_cast<const uint16_t*>(bres_ptr)[r]);
+                conv_out += bv;
+            }} else if constexpr (WRITE_BS) {{
+                uint16_t bv16 = BRES_FP32 ? f32_to_bf16(reinterpret_cast<const float*>(bres_ptr)[r])
+                                          : reinterpret_cast<const uint16_t*>(bres_ptr)[r];
+                bs_dst_bf16[r] = bv16;
+            }}
+            out_fp32[r] = conv_out;
+        }}
+    }}
+}}
+
 // ============================================================================
 // 4. T=1 ULTRA-FUSED MoE (gate_up -> direct Q8_G32 -> loop-k down + ShortConv (FP32/BF16!) + Res)
 //    AND Upgraded LDS-LUT bit-exact fdot2 MoE Down!
@@ -2047,6 +2118,54 @@ torch::Tensor o_proj_conv_res_t1_hip(
     return out;
 }}
 
+template <int W_G, bool CONV_FP32>
+static inline void launch_o_proj_conv_res_p2(
+    hipStream_t st, const uint16_t* x, const uint8_t* qp, const __half* df,
+    void* conv_st, const float* conv_w, const void* bptr, uint16_t* bs_ptr, float* out,
+    int H, int ng, float inv_s5, bool add_res, bool write_bs, bool bres_f32
+) {{
+    constexpr int R_BLK = ((4 * 32) / W_G) * 2;
+    dim3 grid((H + R_BLK - 1) / R_BLK), block(128);
+    if (add_res && !bres_f32) {{
+        o_proj_conv_res_t1_p2_kernel<4, W_G, true, false, false, CONV_FP32><<<grid, block, 0, st>>>(x, qp, df, conv_st, conv_w, bptr, bs_ptr, out, H, ng, inv_s5);
+    }} else if (add_res && bres_f32) {{
+        o_proj_conv_res_t1_p2_kernel<4, W_G, true, false, true, CONV_FP32><<<grid, block, 0, st>>>(x, qp, df, conv_st, conv_w, bptr, bs_ptr, out, H, ng, inv_s5);
+    }} else if (write_bs && !bres_f32) {{
+        o_proj_conv_res_t1_p2_kernel<4, W_G, false, true, false, CONV_FP32><<<grid, block, 0, st>>>(x, qp, df, conv_st, conv_w, bptr, bs_ptr, out, H, ng, inv_s5);
+    }} else if (write_bs && bres_f32) {{
+        o_proj_conv_res_t1_p2_kernel<4, W_G, false, true, true, CONV_FP32><<<grid, block, 0, st>>>(x, qp, df, conv_st, conv_w, bptr, bs_ptr, out, H, ng, inv_s5);
+    }} else {{
+        o_proj_conv_res_t1_p2_kernel<4, W_G, false, false, false, CONV_FP32><<<grid, block, 0, st>>>(x, qp, df, conv_st, conv_w, bptr, bs_ptr, out, H, ng, inv_s5);
+    }}
+}}
+
+torch::Tensor o_proj_conv_res_t1_p2_hip(
+    torch::Tensor x_bf16, torch::Tensor qp, torch::Tensor df,
+    torch::Tensor conv_st, torch::Tensor conv_w,
+    c10::optional<torch::Tensor> block_residual, c10::optional<torch::Tensor> bs_dst_slot
+) {{
+    auto x_c = x_bf16.contiguous();
+    const int H = qp.size(0), ng = df.size(1);
+    auto out = torch::empty({{1, 1, H}}, x_c.options().dtype(torch::kFloat32));
+    hipStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    const bool write_bs = bs_dst_slot.has_value() && block_residual.has_value();
+    const bool add_res  = block_residual.has_value() && (!write_bs);
+    const bool bres_f32 = block_residual.has_value() && (block_residual->scalar_type() == torch::kFloat32);
+    const bool conv_f32 = (conv_st.scalar_type() == torch::kFloat32);
+    const void* bptr    = block_residual.has_value() ? block_residual->data_ptr() : nullptr;
+    uint16_t* bs_ptr    = write_bs ? reinterpret_cast<uint16_t*>(bs_dst_slot->data_ptr()) : nullptr;
+    const float inv_s5  = 1.0f / sqrtf(5.0f);
+
+    if ((ng & 15) == 0) {{
+        if (conv_f32) {{ launch_o_proj_conv_res_p2<16, true>(st, reinterpret_cast<const uint16_t*>(x_c.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), conv_st.data_ptr(), conv_w.data_ptr<float>(), bptr, bs_ptr, out.data_ptr<float>(), H, ng, inv_s5, add_res, write_bs, bres_f32); }}
+        else {{ launch_o_proj_conv_res_p2<16, false>(st, reinterpret_cast<const uint16_t*>(x_c.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), conv_st.data_ptr(), conv_w.data_ptr<float>(), bptr, bs_ptr, out.data_ptr<float>(), H, ng, inv_s5, add_res, write_bs, bres_f32); }}
+    }} else {{
+        if (conv_f32) {{ launch_o_proj_conv_res_p2<8, true>(st, reinterpret_cast<const uint16_t*>(x_c.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), conv_st.data_ptr(), conv_w.data_ptr<float>(), bptr, bs_ptr, out.data_ptr<float>(), H, ng, inv_s5, add_res, write_bs, bres_f32); }}
+        else {{ launch_o_proj_conv_res_p2<8, false>(st, reinterpret_cast<const uint16_t*>(x_c.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), conv_st.data_ptr(), conv_w.data_ptr<float>(), bptr, bs_ptr, out.data_ptr<float>(), H, ng, inv_s5, add_res, write_bs, bres_f32); }}
+    }}
+    return out;
+}}
+
 static inline torch::Tensor _launch_moe_gu_dn_t1_sd4_core(
     const int8_t* xq_ptr, const __half* xs_ptr, const torch::TensorOptions& bf16_opts,
     torch::Tensor gu_q, torch::Tensor gu_d, torch::Tensor dn_q, torch::Tensor dn_d,
@@ -2472,6 +2591,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
     m.def("gemv_p4_kv_batched_t1_hip", &gemv_p4_kv_batched_t1_hip);
     m.def("gemv_p4_qkv3_kv_fused_t1_hip", &gemv_p4_qkv3_kv_fused_t1_hip);
     m.def("o_proj_conv_res_t1_hip", &o_proj_conv_res_t1_hip);
+    m.def("o_proj_conv_res_t1_p2_hip", &o_proj_conv_res_t1_p2_hip);
     m.def("moe_gu_dn_fused_t1_sd4_hip", &moe_gu_dn_fused_t1_sd4_hip);
     m.def("moe_gu_dn_fused_t1_sd4_preq_hip", &moe_gu_dn_fused_t1_sd4_preq_hip);
     m.def("moe_dn_fused_t1_hip", &moe_dn_fused_t1_hip);
@@ -2503,12 +2623,12 @@ def get_hip_rdna4_ext():
     try:
         from torch.utils.cpp_extension import load_inline
 
-        cache_dir = os.path.expanduser("~/.cache/prime_quant_hip")
+        cache_dir = os.path.expanduser("~/.cache/prime_quant_hip/rdna4")
         os.makedirs(cache_dir, exist_ok=True)
         props = torch.cuda.get_device_properties(0)
         arch = getattr(props, "gcnArchName", "gfx1200").split(":")[0] or "gfx1200"
         _EXT = load_inline(
-            name=f"prime_quant_hip_rdna4_{arch}_v6",
+            name=f"prime_quant_hip_rdna4_{arch}_v7",
             cpp_sources="",
             cuda_sources=_build_hip_source(),
             extra_cuda_cflags=["-O3", f"--offload-arch={arch}"],
