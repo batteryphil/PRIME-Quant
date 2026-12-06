@@ -1446,12 +1446,16 @@ def _router_topk_fast_kernel(
     scale,
     E: tl.constexpr,
     TOP_K: tl.constexpr,
+    E_PAD: tl.constexpr,
+    K_PAD: tl.constexpr,
 ):
-    """Unrolled 8-pass argmax TopK over E=128 (zero 128-element bitonic sort network, 1 warp!)."""
-    offs = tl.arange(0, E)
-    lg = tl.load(logits_ptr + offs).to(tl.float32)
-    sc = tl.sigmoid(lg)
-    sb = sc + tl.load(bias_ptr + offs).to(tl.float32)
+    """Unrolled TOP_K-pass argmax TopK over E experts (supports non-power-of-2 E & TOP_K, 1 warp)."""
+    offs = tl.arange(0, E_PAD)
+    em = offs < E
+    lg = tl.load(logits_ptr + offs, mask=em, other=0.0).to(tl.float32)
+    sc = tl.where(em, tl.sigmoid(lg), 0.0)
+    bias = tl.load(bias_ptr + offs, mask=em, other=0.0).to(tl.float32)
+    sb = tl.where(em, sc + bias, -1.0e9)
     w_sum = 0.0
     for ki in tl.static_range(0, TOP_K):
         idx = tl.argmax(sb, axis=0)
@@ -1461,8 +1465,9 @@ def _router_topk_fast_kernel(
         w_sum += w_val
         sb = tl.where(offs == idx, -1.0e9, sb)
     inv_s = scale / (w_sum + 1.0e-20)
-    k_offs = tl.arange(0, TOP_K)
-    tl.store(w_out_ptr + k_offs, tl.load(w_out_ptr + k_offs) * inv_s)
+    k_offs = tl.arange(0, K_PAD)
+    km = k_offs < TOP_K
+    tl.store(w_out_ptr + k_offs, tl.load(w_out_ptr + k_offs, mask=km, other=0.0) * inv_s, mask=km)
 
 
 @triton.jit
@@ -1813,7 +1818,11 @@ def router_gemv_topk_triton(
         _router_gemv_1row_kernel[(E,)](x_bf16, weight_f32, logits, logits, logits, K, BLOCK_K=512, FUSE_Q8=False, num_warps=4)
     w_out = torch.empty((top_k,), device=x_bf16.device, dtype=torch.float32)
     i_out = torch.empty((top_k,), device=x_bf16.device, dtype=torch.int64)
-    _router_topk_fast_kernel[(1,)](logits, bias_f32, w_out, i_out, float(scale), E=E, TOP_K=top_k, num_warps=1)
+    E_PAD = max(16, 1 << (E - 1).bit_length())
+    K_PAD = max(1, 1 << (top_k - 1).bit_length())
+    _router_topk_fast_kernel[(1,)](
+        logits, bias_f32, w_out, i_out, float(scale), E=E, TOP_K=top_k, E_PAD=E_PAD, K_PAD=K_PAD, num_warps=1
+    )
     if return_q8:
         return w_out, i_out, xq, xs
     return w_out, i_out
