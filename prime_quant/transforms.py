@@ -301,3 +301,31 @@ def apply_mha_vo_gha(
         "signs_flipped": int((signs < 0).sum().item()),
         "perm_changed": int((perm != torch.arange(head_dim, device=dev)).sum().item()),
     }
+
+
+@torch.no_grad()
+def apply_block_ortho(
+    w2: torch.Tensor,
+    q_blk: torch.Tensor,
+    m_chunk: int = 131072,
+) -> torch.Tensor:
+    """
+    Applies a block-orthogonal matrix `Q_blk [B, B]` cleanly across `[R, C]` (`C % B == 0`) via
+    chunked matmuls (`M <= m_chunk`) so ROCm rocBLAS `M >= 524,288` row-zeroing is never triggered.
+    Returns rotated `[R, C]` in `w2.dtype`.
+    """
+    assert w2.ndim == 2 and q_blk.ndim == 2 and q_blk.shape[0] == q_blk.shape[1]
+    rows, cols = w2.shape
+    blk = int(q_blk.shape[0])
+    assert cols % blk == 0, f"cols={cols} must be divisible by block size B={blk}"
+    dev = w2.device
+    q_f32 = q_blk.to(device=dev, dtype=torch.float32)
+    w_blk = w2.float().reshape(-1, blk)
+    m_tot = w_blk.shape[0]
+    if m_tot <= m_chunk:
+        return (w_blk @ q_f32).reshape(rows, cols).to(w2.dtype)
+    out = torch.empty((m_tot, blk), device=dev, dtype=torch.float32)
+    for s0 in range(0, m_tot, m_chunk):
+        s1 = min(s0 + m_chunk, m_tot)
+        out[s0:s1] = w_blk[s0:s1] @ q_f32
+    return out.reshape(rows, cols).to(w2.dtype)

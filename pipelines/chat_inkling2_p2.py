@@ -698,7 +698,7 @@ def install_inkling2_fast_ops() -> None:
         if k_st is None or v_st is None or c2_st is None or c3_st is None:
             return None
         o_lin = attn.o_proj.linear
-        if not (isinstance(o_lin, PrimeLiveModule) and o_lin.fmt == "p4_0" and o_lin.bias is None and o_lin.group_size == 32):
+        if not (isinstance(o_lin, PrimeLiveModule) and o_lin.fmt in ("p4_0", "p2_0") and o_lin.bias is None and o_lin.group_size == 32):
             return None
         if not isinstance(self.mlp.experts, PrimeLiveMoEExperts):
             return None
@@ -881,7 +881,8 @@ def install_inkling2_fast_ops() -> None:
             and o_lin.cols == o_lin.pcols
             and (o_lin.pcols & 31) == 0
         ):
-            res_fp32 = hip_ext.o_proj_conv_res_t1_hip(
+            _o_fn = hip_ext.o_proj_conv_res_t1_hip if o_lin.fmt == "p4_0" else hip_ext.o_proj_conv_res_t1_p2_hip
+            res_fp32 = _o_fn(
                 attn_out.view(-1), o_lin.q_pack, o_lin.d_f16,
                 c2_st, self.post_attention_convolution._w2d,
                 block_residual, bs_buf[s_cur] if self.is_block_boundary else None,
@@ -889,7 +890,7 @@ def install_inkling2_fast_ops() -> None:
             s_mlp = s_cur + 1 if self.is_block_boundary else s_cur
         else:
             o_out = _gemv_prime_g32_fast(
-                attn_out.view(-1), o_lin.q_pack, o_lin.d_f16, None, "p4_0", o_lin.rows, o_lin.cols, o_lin.pcols
+                attn_out.view(-1), o_lin.q_pack, o_lin.d_f16, None, o_lin.fmt, o_lin.rows, o_lin.cols, o_lin.pcols
             )
             if self.is_block_boundary:
                 res_fp32 = short_conv1d_res_add_fp32_triton(
@@ -937,8 +938,8 @@ def install_inkling2_fast_ops() -> None:
         use_hip_moe = (
             hip_ext is not None
             and exp.group_size == 32
-            and exp.fmt in ("p2_0", "p4_0")
-            and exp.dn_fmt in ("p2_0", "p4_0")
+            and exp.fmt in ("p2_0", "p4_0", "p2_v4")
+            and exp.dn_fmt in ("p2_0", "p4_0", "p2_v4")
             and exp._fused_act is not None
             and exp.gu_rows == 2 * exp.intermediate_dim
             and (exp.intermediate_dim & 31) == 0
@@ -947,7 +948,8 @@ def install_inkling2_fast_ops() -> None:
             and c3_st.is_contiguous()
             and self.post_mlp_convolution._w2d.dtype == torch.float32
         )
-        use_preq = use_hip_moe and (os.environ.get("PRIME_HIP_T1_MOE_FDOT2", "0") != "1") and hasattr(hip_ext, "moe_gu_dn_fused_t1_sd4_preq_hip")
+        force_sd4 = (exp.fmt == "p2_v4") or (exp.dn_fmt == "p2_v4")
+        use_preq = use_hip_moe and (force_sd4 or os.environ.get("PRIME_HIP_T1_MOE_FDOT2", "0") != "1") and hasattr(hip_ext, "moe_gu_dn_fused_t1_sd4_preq_hip")
         if use_preq:
             top_k_w, top_k_i, mlp_q8, mlp_sc = router_gemv_topk_triton(
                 mlp_bf16, w_gate, gate.e_score_correction_bias, gate.top_k, gate.routed_scaling_factor, return_q8=True
@@ -958,23 +960,26 @@ def install_inkling2_fast_ops() -> None:
                     top_k_i, top_k_w, c3_st, self.post_mlp_convolution._w2d, res_fp32,
                     exp.intermediate_dim, exp._fused_act[0], exp._fused_act[1],
                     exp.fmt == "p4_0", exp.dn_fmt == "p4_0",
+                    exp.fmt == "p2_v4", exp.dn_fmt == "p2_v4",
                 )
             return hip_ext.moe_gu_dn_fused_t1_sd4_hip(
                 mlp_bf16, exp.gu_q, exp.gu_d, exp.dn_q, exp.dn_d,
                 top_k_i, top_k_w, c3_st, self.post_mlp_convolution._w2d, res_fp32,
                 exp.intermediate_dim, exp._fused_act[0], exp._fused_act[1],
                 exp.fmt == "p4_0", exp.dn_fmt == "p4_0",
+                exp.fmt == "p2_v4", exp.dn_fmt == "p2_v4",
             )
         top_k_w, top_k_i = router_gemv_topk_triton(
             mlp_bf16, w_gate, gate.e_score_correction_bias, gate.top_k, gate.routed_scaling_factor
         )
         if use_hip_moe:
-            if os.environ.get("PRIME_HIP_T1_MOE_FDOT2", "0") != "1":
+            if force_sd4 or os.environ.get("PRIME_HIP_T1_MOE_FDOT2", "0") != "1":
                 return hip_ext.moe_gu_dn_fused_t1_sd4_hip(
                     mlp_bf16, exp.gu_q, exp.gu_d, exp.dn_q, exp.dn_d,
                     top_k_i, top_k_w, c3_st, self.post_mlp_convolution._w2d, res_fp32,
                     exp.intermediate_dim, exp._fused_act[0], exp._fused_act[1],
                     exp.fmt == "p4_0", exp.dn_fmt == "p4_0",
+                    exp.fmt == "p2_v4", exp.dn_fmt == "p2_v4",
                 )
             h_mid = _gemv_moe_gu_act_fast(
                 mlp_bf16, exp.gu_q, exp.gu_d, top_k_i, exp.fmt,
@@ -1049,6 +1054,9 @@ def install_inkling2_fast_ops() -> None:
                 prev_bs = bs_cur[num_pre + 1 :]
                 prev_s = s_cur - (num_pre + 1)
                 prev_h = hidden_states
+                _kb = getattr(self, "_active_kan_bridge", None)
+                if _kb is not None:
+                    prev_h = _kb.step(prev_h, loop_idx)
 
                 bs_next = bs_b if (bs_cur is bs_a) else bs_a
                 if loop_idx == 1 and num_pre > 0:
@@ -1275,8 +1283,8 @@ class Inkling2GraphEngine:
             if not (
                 isinstance(exp, PrimeLiveMoEExperts)
                 and exp.group_size == 32
-                and exp.fmt in ("p2_0", "p4_0")
-                and exp.dn_fmt in ("p2_0", "p4_0")
+                and exp.fmt in ("p2_0", "p4_0", "p2_v4")
+                and exp.dn_fmt in ("p2_0", "p4_0", "p2_v4")
                 and exp._fused_act is not None
                 and int(layer.mlp.gate.top_k) == 8
             ):
@@ -1516,6 +1524,16 @@ class Inkling2GraphEngine:
         prompt_ids_list = input_ids[0].cpu().tolist() if (use_vault or can_spec) else []
         reused_prefix_tokens = 0
 
+        _kb = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_active_kan_bridge", None)
+        _kb_base_scale = float(getattr(_kb, "runtime_scale", 0.0)) if _kb is not None else 0.0
+
+        def _set_kb_scale(val: float) -> None:
+            if _kb is not None and hasattr(_kb, "set_live_scale"):
+                _kb.set_live_scale(val)
+
+        # Full KAN scale during prompt prefill & reasoning; gated off in answer/tool tokens to prevent self-doubt stuttering
+        _set_kb_scale(_kb_base_scale)
+
         torch.cuda.synchronize()
         t_pre = time.time()
         if use_vault:
@@ -1633,6 +1651,7 @@ class Inkling2GraphEngine:
 
         in_thinking = tok0 == TOK_CONTENT_THINKING
         in_answer = tok0 == TOK_CONTENT_TEXT
+        _set_kb_scale(_kb_base_scale if in_thinking else 0.0)
         think_tokens: List[int] = []
         answer_tokens: List[int] = []
         total_think_tokens = 0
@@ -1720,9 +1739,11 @@ class Inkling2GraphEngine:
                         finish_reason = "stop"
                         return True
                     in_thinking = False
+                    _set_kb_scale(0.0)
                     forced_queue = list(close_think_seq)
                 else:
                     in_thinking = True
+                    _set_kb_scale(_kb_base_scale)
                     think_tokens.clear()
                     _s_think_ids.clear()
                     _s_think_sent = 0
@@ -1732,6 +1753,7 @@ class Inkling2GraphEngine:
                 in_thinking = False
                 in_tool_json = False
                 in_answer = True
+                _set_kb_scale(0.0)
                 _s_ans_ids.clear()
                 _s_ans_sent = 0
                 grace_left = -1
@@ -1741,6 +1763,7 @@ class Inkling2GraphEngine:
                 in_thinking = False
                 in_answer = False
                 in_tool_json = True
+                _set_kb_scale(0.0)
                 tool_json_tokens = 0
                 grace_left = -1
                 if on_delta is not None:
@@ -1753,6 +1776,7 @@ class Inkling2GraphEngine:
                 in_thinking = False
                 in_answer = False
                 in_tool_json = False
+                _set_kb_scale(0.0)
                 grace_left = -1
             elif in_tool_json:
                 tool_json_tokens += 1
@@ -1768,6 +1792,7 @@ class Inkling2GraphEngine:
                 if hit_loop:
                     _flush_stream("reasoning", force=True)
                     in_thinking = False
+                    _set_kb_scale(0.0)
                     thinking_closed_by_guard = True
                     loop_broken = True
                     grace_left = -1
@@ -1780,6 +1805,7 @@ class Inkling2GraphEngine:
                     if at_boundary or grace_left == 0:
                         _flush_stream("reasoning", force=True)
                         in_thinking = False
+                        _set_kb_scale(0.0)
                         thinking_closed_by_guard = True
                         thinking_capped = True
                         grace_left = -1
@@ -1956,6 +1982,7 @@ class Inkling2GraphEngine:
             n_dec = max(1, len(gen_ids) - 1)
             tok_s = n_dec / max(dt, 1e-6)
         finally:
+            _set_kb_scale(_kb_base_scale)
             _GRAPH_POS[0] = None
             g_logits = None
             v_logits = None
@@ -2009,7 +2036,7 @@ class Inkling2GraphEngine:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Hyper-Fused HIP/CUDA-Graph + VAULT O(1) 100K+ inference for PRIME-Quant Inkling-2-Mini")
     ap.add_argument("--src-model", type=str, default="/data/prime_quant_models/Inkling-2-Mini")
-    ap.add_argument("--checkpoint", type=str, default="/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors")
+    ap.add_argument("--checkpoint", type=str, default="/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors")
     ap.add_argument("--max-cache-len", type=int, default=8192)
     ap.add_argument("--max-new-tokens", type=int, default=4096)
     ap.add_argument("--vault", type=str, default="auto", choices=["auto", "on", "off"], help="VAULT O(1) 100K+ global KV eviction mode")

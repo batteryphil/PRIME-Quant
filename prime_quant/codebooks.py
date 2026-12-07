@@ -36,6 +36,16 @@ DT_P4_G64 = 3
 DT_P2_G32 = 4
 DT_P4_G32 = 5
 DT_Q2_G32 = 6
+DT_P2_V4 = 7
+
+from .p2_v4 import (  # noqa: E402
+    P2_V4_CB_I8,
+    P2_V4_CB_U32,
+    block_gptq_p2_v4,
+    double_quant_scales_i8,
+    prepare_p2_v4_block_gptq,
+    quantize_p2_v4_weighted,
+)
 
 # 1. Pure-Prime Asymmetric 2-Bit (`P2_G32`)
 P2_LUT_LIST: List[float] = [-23.0, -7.0, 5.0, 17.0]

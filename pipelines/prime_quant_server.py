@@ -38,13 +38,17 @@ DEFAULT_PORT = int(os.environ.get("PRIME_QUANT_PORT", "8088"))
 DEFAULT_SRC_MODEL = os.environ.get("PRIME_QUANT_SRC_MODEL", "/data/prime_quant_models/Inkling-2-Mini")
 DEFAULT_CHECKPOINT = os.environ.get(
     "PRIME_QUANT_CHECKPOINT",
-    "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
+    "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors",
 )
 CHECKPOINT_ALIASES: Dict[str, str] = {
     "prime-quant/inkling-2-mini": DEFAULT_CHECKPOINT,
     "prime-quant/inkling-2-mini-rag": DEFAULT_CHECKPOINT,
     "inkling-2-mini": DEFAULT_CHECKPOINT,
     "inkling-2-mini-rag": DEFAULT_CHECKPOINT,
+    "inkling-2-mini-v2-maxcomp": "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors",
+    "inkling-2-mini-p2-v4": "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors",
+    "p2_v4": "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors",
+    "inkling-2-mini-v1-maxcomp": "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
     "inkling-2-mini-maxcomp": "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
     "maxcomp": "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
     "inkling-2-mini-looptop8": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
@@ -353,6 +357,32 @@ def _run_worker(args: argparse.Namespace) -> None:
         load_stats = load_prime_safetensors(
             model, args.checkpoint, device="cuda", compute_dtype=torch.bfloat16
         )
+
+        # FastKAN Recurrence Bridge (Option 1)
+        kan_bridge_path = getattr(args, "kan_bridge", "/data/prime_quant_models/inkling2_kan_bridge_reasoning.pt")
+        kan_scale = float(getattr(args, "kan_scale", 0.75))
+        kan_active = False
+        if kan_bridge_path and os.path.exists(kan_bridge_path) and not getattr(args, "no_kan_bridge", False):
+            try:
+                from inkling_kan_bridge import InklingKANRecurrenceBridge
+                h_size = cfg.text_config.hidden_size
+                kan_bridge = InklingKANRecurrenceBridge(
+                    hidden_size=h_size,
+                    bottleneck_rank=256,
+                    grid_size=8,
+                    num_loop_passes=3,
+                    dtype=torch.bfloat16,
+                )
+                kan_bridge.load_state_dict(torch.load(kan_bridge_path, map_location="cuda"))
+                kan_bridge = kan_bridge.to(device="cuda", dtype=torch.bfloat16)
+                kan_bridge.eval()
+                kan_bridge.runtime_scale = kan_scale
+                model.model.language_model._active_kan_bridge = kan_bridge
+                kan_active = True
+                print(f"[worker] FastKAN Recurrence Bridge active (alpha={kan_scale}) from {kan_bridge_path}", flush=True)
+            except Exception as e:
+                print(f"[worker warning] Failed to attach FastKAN bridge: {e}", flush=True)
+
         engine = Inkling2GraphEngine(
             model,
             tokenizer,
@@ -374,6 +404,8 @@ def _run_worker(args: argparse.Namespace) -> None:
                 "ok": True,
                 "load_sec": round(load_sec, 2),
                 "checkpoint": args.checkpoint,
+                "kan_bridge": kan_active,
+                "kan_scale": kan_scale if kan_active else None,
                 "resident_vram_mb": round(float(load_stats.get("resident_vram_mb", 0.0)), 1),
                 "vram_allocated_mb": round(torch.cuda.memory_allocated() / 1e6, 1),
                 "vram_reserved_mb": round(torch.cuda.memory_reserved() / 1e6, 1),
@@ -494,6 +526,9 @@ class GPUWorkerManager:
         kv_quant: str = "int8",
         no_speculative: bool = False,
         no_hip_kernels: bool = False,
+        kan_bridge: Optional[str] = "/data/prime_quant_models/inkling2_kan_bridge_reasoning.pt",
+        kan_scale: float = 0.75,
+        no_kan_bridge: bool = False,
     ):
         self.src_model = src_model
         self.default_checkpoint = default_checkpoint
@@ -505,6 +540,11 @@ class GPUWorkerManager:
         self.kv_quant = kv_quant
         self.no_speculative = bool(no_speculative)
         self.no_hip_kernels = bool(no_hip_kernels)
+        self.kan_bridge = kan_bridge
+        self.kan_scale = float(kan_scale)
+        self.no_kan_bridge = bool(no_kan_bridge)
+        self._kan_bridge_active = False
+        self._kan_scale: Optional[float] = float(kan_scale)
 
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[Any]] = None
@@ -682,6 +722,10 @@ class GPUWorkerManager:
             cmd.append("--no-speculative")
         if self.no_hip_kernels:
             cmd.append("--no-hip-kernels")
+        if self.no_kan_bridge:
+            cmd.append("--no-kan-bridge")
+        elif self.kan_bridge:
+            cmd.extend(["--kan-bridge", self.kan_bridge, "--kan-scale", str(self.kan_scale)])
 
         log_fp = open(WORKER_LOG_PATH, "a", encoding="utf-8")
         try:
@@ -728,6 +772,8 @@ class GPUWorkerManager:
         self._load_sec = float(ready_msg.get("load_sec", 0.0))
         self._vram_allocated_mb = float(ready_msg.get("vram_allocated_mb", 0.0))
         self._vram_reserved_mb = float(ready_msg.get("vram_reserved_mb", 0.0))
+        self._kan_bridge_active = bool(ready_msg.get("kan_bridge", False))
+        self._kan_scale = float(ready_msg.get("kan_scale", self.kan_scale)) if self._kan_bridge_active else None
         self._last_used_mono = time.monotonic()
 
     def status(self) -> Dict[str, Any]:
@@ -750,6 +796,8 @@ class GPUWorkerManager:
             "busy": self._busy,
             "checkpoint": os.path.basename(active_ckpt) if active_ckpt else None,
             "default_checkpoint": os.path.basename(self.default_checkpoint),
+            "kan_bridge": self._kan_bridge_active if loaded else False,
+            "kan_scale": self._kan_scale if loaded and self._kan_bridge_active else None,
             "load_sec": self._load_sec if loaded else None,
             "vram_allocated_mb": self._vram_allocated_mb if loaded else 0.0,
             "vram_reserved_mb": self._vram_reserved_mb if loaded else 0.0,
@@ -939,6 +987,7 @@ try:
         min_p: float = 0.0
         presence_penalty: float = 0.0
         frequency_penalty: float = 0.0
+        repeat_penalty: float = 1.05
         seed: Optional[int] = None
         stream: bool = False
         stream_options: Optional[Dict[str, Any]] = None
@@ -1158,6 +1207,10 @@ def create_app(manager: GPUWorkerManager):
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.get("/v1")
+    def v1_root() -> Dict[str, Any]:
+        return {"object": "list", "data": [{"id": "v1", "object": "endpoint", "owned_by": "prime-quant-local"}], "ok": True}
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -1498,6 +1551,7 @@ def create_app(manager: GPUWorkerManager):
                         top_p=req.top_p,
                         top_k=req.top_k,
                         min_p=req.min_p,
+                        repeat_penalty=float(req.repeat_penalty),
                         presence_penalty=req.presence_penalty,
                         max_thinking_tokens=think_cap,
                         min_answer_tokens=min_ans,
@@ -1636,6 +1690,7 @@ def create_app(manager: GPUWorkerManager):
                 top_p=req.top_p,
                 top_k=req.top_k,
                 min_p=req.min_p,
+                repeat_penalty=float(req.repeat_penalty),
                 presence_penalty=req.presence_penalty,
                 max_thinking_tokens=think_cap,
                 min_answer_tokens=min_ans,
@@ -1715,6 +1770,14 @@ def main() -> None:
     ap.add_argument("--kv-quant", type=str, default="int8", choices=["int8", "bf16"])
     ap.add_argument("--no-speculative", action="store_true")
     ap.add_argument("--no-hip-kernels", action="store_true")
+    ap.add_argument(
+        "--kan-bridge",
+        type=str,
+        default="/data/prime_quant_models/inkling2_kan_bridge_reasoning.pt",
+        help="Path to trained FastKAN recurrence bridge checkpoint",
+    )
+    ap.add_argument("--kan-scale", type=float, default=0.75, help="FastKAN recurrence injection alpha scale (default 0.75)")
+    ap.add_argument("--no-kan-bridge", action="store_true", help="Disable FastKAN recurrence bridge")
     args = ap.parse_args()
 
     if args.worker:
@@ -1734,6 +1797,9 @@ def main() -> None:
         kv_quant=args.kv_quant,
         no_speculative=args.no_speculative,
         no_hip_kernels=args.no_hip_kernels,
+        kan_bridge=args.kan_bridge,
+        kan_scale=args.kan_scale,
+        no_kan_bridge=args.no_kan_bridge,
     )
 
     def _cleanup(*_a: Any) -> None:

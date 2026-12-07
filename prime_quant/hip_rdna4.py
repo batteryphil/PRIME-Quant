@@ -31,6 +31,8 @@ from typing import Optional
 
 import torch
 
+from .codebooks import P2_V4_CB_U32
+
 _P2 = [-23, -7, 5, 17]
 _P4 = [-127, -101, -80, -62, -46, -33, -21, -10, 0, 10, 21, 33, 46, 62, 80, 101]
 
@@ -71,8 +73,9 @@ def _build_hip_source() -> str:
 __device__ __constant__ uint32_t c_p2_h2_lo[256] = {{ {fmt_u32(p2_h2_lo)} }};
 __device__ __constant__ uint32_t c_p2_h2_hi[256] = {{ {fmt_u32(p2_h2_hi)} }};
 __device__ __constant__ uint32_t c_p4_h2[256]    = {{ {fmt_u32(p4_h2)} }};
-__device__ __constant__ uint32_t c_p2_i8x4[256]  = {{ {fmt_u32(p2_i8x4)} }};
-__device__ __constant__ uint16_t c_p4_i8x2[256]  = {{ {fmt_u16(p4_i8x2)} }};
+__device__ __constant__ uint32_t c_p2_i8x4[256]    = {{ {fmt_u32(p2_i8x4)} }};
+__device__ __constant__ uint32_t c_p2_v4_i8x4[256] = {{ {fmt_u32(P2_V4_CB_U32)} }};
+__device__ __constant__ uint16_t c_p4_i8x2[256]    = {{ {fmt_u16(p4_i8x2)} }};
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t bits) {{
     return __uint_as_float((uint32_t)bits << 16);
@@ -365,7 +368,7 @@ void gemv_t1_fdot2_kernel(
     }}
 }}
 
-template <int WAVES, int W_G, bool HAS_SOFTCAP, bool OUT_FP32>
+template <int WAVES, int W_G, bool HAS_SOFTCAP, bool OUT_FP32, bool USE_V4 = false>
 __global__ __launch_bounds__(WAVES * 32)
 void gemv_t1_p2_sd4_kernel(
     const int8_t*   __restrict__ x_q8,
@@ -379,7 +382,7 @@ void gemv_t1_p2_sd4_kernel(
 ) {{
     __shared__ uint32_t l_p2[256];
     const int tid = threadIdx.x;
-    for (int i = tid; i < 256; i += WAVES * 32) l_p2[i] = c_p2_i8x4[i];
+    for (int i = tid; i < 256; i += WAVES * 32) l_p2[i] = USE_V4 ? c_p2_v4_i8x4[i] : c_p2_i8x4[i];
     __syncthreads();
 
     constexpr int SWPB = (WAVES * 32) / W_G;
@@ -642,7 +645,7 @@ void o_proj_conv_res_t1_p2_kernel(
 // 4. T=1 ULTRA-FUSED MoE (gate_up -> direct Q8_G32 -> loop-k down + ShortConv (FP32/BF16!) + Res)
 //    AND Upgraded LDS-LUT bit-exact fdot2 MoE Down!
 // ============================================================================
-template <int WAVES, bool IS_P4>
+template <int WAVES, bool IS_P4, bool USE_V4 = false>
 __global__ __launch_bounds__(WAVES * 32)
 void moe_gu_act_q8_t1_sd4_kernel(
     const int8_t*   __restrict__ x_q8,
@@ -662,7 +665,7 @@ void moe_gu_act_q8_t1_sd4_kernel(
     if constexpr (IS_P4) {{
         for (int i = tid; i < 256; i += WAVES * 32) l_p4[i] = c_p4_i8x2[i];
     }} else {{
-        for (int i = tid; i < 256; i += WAVES * 32) l_p2[i] = c_p2_i8x4[i];
+        for (int i = tid; i < 256; i += WAVES * 32) l_p2[i] = USE_V4 ? c_p2_v4_i8x4[i] : c_p2_i8x4[i];
     }}
     __syncthreads();
 
@@ -724,7 +727,7 @@ void moe_gu_act_q8_t1_sd4_kernel(
     }}
 }}
 
-template <int WAVES, bool IS_P4, bool CONV_FP32>
+template <int WAVES, bool IS_P4, bool CONV_FP32, bool USE_V4 = false>
 __global__ __launch_bounds__(WAVES * 32)
 void moe_dn_fused_t1_sd4_kernel(
     const int8_t*   __restrict__ x_q8,
@@ -746,7 +749,7 @@ void moe_dn_fused_t1_sd4_kernel(
     if constexpr (IS_P4) {{
         for (int i = tid; i < 256; i += WAVES * 32) l_p4[i] = c_p4_i8x2[i];
     }} else {{
-        for (int i = tid; i < 256; i += WAVES * 32) l_p2[i] = c_p2_i8x4[i];
+        for (int i = tid; i < 256; i += WAVES * 32) l_p2[i] = USE_V4 ? c_p2_v4_i8x4[i] : c_p2_i8x4[i];
     }}
     __syncthreads();
 
@@ -837,6 +840,7 @@ void moe_dn_fused_t1_sd4_kernel(
 }}
 
 // 256B-coalesced W32 + Packed-Tail T=1 P2 MoE gate_up (4 rows/wave, x cached in regs -> 269 GB/s!)
+template <bool USE_V4 = false>
 __global__ __launch_bounds__(256)
 void moe_gu_act_q8_t1_p2_w32_kernel(
     const int8_t*   __restrict__ x_q8,
@@ -852,7 +856,7 @@ void moe_gu_act_q8_t1_p2_w32_kernel(
     __shared__ uint32_t l_p2[256];
     __shared__ float s_act[32];
     const int tid = threadIdx.x;
-    l_p2[tid] = c_p2_i8x4[tid];
+    l_p2[tid] = USE_V4 ? c_p2_v4_i8x4[tid] : c_p2_i8x4[tid];
     __syncthreads();
 
     const int k = blockIdx.y;
@@ -932,7 +936,7 @@ void moe_gu_act_q8_t1_p2_w32_kernel(
 }}
 
 // R=2 Rows/Wave T=1 P2 MoE Down + Weighted Reduce + ShortConv + Residual (277 GB/s!)
-template <bool CONV_FP32>
+template <bool CONV_FP32, bool USE_V4 = false>
 __global__ __launch_bounds__(128)
 void moe_dn_fused_t1_p2_r2_kernel(
     const int8_t*   __restrict__ x_q8,
@@ -950,7 +954,7 @@ void moe_dn_fused_t1_p2_r2_kernel(
 ) {{
     __shared__ uint32_t l_p2[256];
     const int tid = threadIdx.x;
-    for (int i = tid; i < 256; i += 128) l_p2[i] = c_p2_i8x4[i];
+    for (int i = tid; i < 256; i += 128) l_p2[i] = USE_V4 ? c_p2_v4_i8x4[i] : c_p2_i8x4[i];
     __syncthreads();
 
     const int r0 = (blockIdx.x * 4 + (tid >> 5)) * 2;
@@ -1747,7 +1751,7 @@ void moe_dedup_fast_kernel(
 }}
 
 // Hoisted-Depack + Fused In-Block Q8_G32 Output T=5 MoE gate_up (eliminates 48 quant_x_q8 launches!)
-template <int M_TOK, int K_EXP, bool IS_P4>
+template <int M_TOK, int K_EXP, bool IS_P4, bool USE_V4 = false>
 __global__ __launch_bounds__(256)
 void moe_gu_dedup_t5_sd4_q8out_kernel(
     const int8_t*   __restrict__ x_q8,
@@ -1773,7 +1777,7 @@ void moe_gu_dedup_t5_sd4_q8out_kernel(
     if constexpr (IS_P4) {{
         l_p4[tid] = c_p4_i8x2[tid];
     }} else {{
-        l_p2[tid] = c_p2_i8x4[tid];
+        l_p2[tid] = USE_V4 ? c_p2_v4_i8x4[tid] : c_p2_i8x4[tid];
     }}
     __syncthreads();
 
@@ -1856,7 +1860,7 @@ void moe_gu_dedup_t5_sd4_q8out_kernel(
 }}
 
 // Hoisted-Depack T=5 MoE down_proj
-template <int WAVES, int M_TOK, int K_EXP, bool IS_P4>
+template <int WAVES, int M_TOK, int K_EXP, bool IS_P4, bool USE_V4 = false>
 __global__ __launch_bounds__(WAVES * 32)
 void moe_dn_dedup_t5_sd4_kernel(
     const int8_t*   __restrict__ x_q8,
@@ -1880,7 +1884,7 @@ void moe_dn_dedup_t5_sd4_kernel(
     if constexpr (IS_P4) {{
         for (int i = tid; i < 256; i += WAVES * 32) l_p4[i] = c_p4_i8x2[i];
     }} else {{
-        for (int i = tid; i < 256; i += WAVES * 32) l_p2[i] = c_p2_i8x4[i];
+        for (int i = tid; i < 256; i += WAVES * 32) l_p2[i] = USE_V4 ? c_p2_v4_i8x4[i] : c_p2_i8x4[i];
     }}
     __syncthreads();
 
@@ -1932,9 +1936,34 @@ void moe_dn_dedup_t5_sd4_kernel(
 // ============================================================================
 // PyBind11 C++ Wrappers
 // ============================================================================
+template <bool USE_V4>
+static inline void _launch_gemv_t1_p2_sd4(
+    hipStream_t st,
+    const int8_t* xq, const __half* xs, const uint8_t* qp, const __half* df,
+    const uint16_t* b16, const float* b32, void* out_ptr,
+    int rows, int ng, int bias_kind, float softcap, bool has_sc, bool out_fp32
+) {{
+    if ((ng & 31) == 0 && rows >= 1024) {{
+        dim3 grid((rows + 3) / 4), block(128);
+        if (has_sc && out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 32, true, true, USE_V4><<<grid, block, 0, st>>>(xq, xs, qp, df, b16, b32, out_ptr, rows, ng, bias_kind, softcap); }}
+        else if (out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 32, false, true, USE_V4><<<grid, block, 0, st>>>(xq, xs, qp, df, b16, b32, out_ptr, rows, ng, bias_kind, softcap); }}
+        else {{ gemv_t1_p2_sd4_kernel<4, 32, false, false, USE_V4><<<grid, block, 0, st>>>(xq, xs, qp, df, b16, b32, out_ptr, rows, ng, bias_kind, softcap); }}
+    }} else if ((ng & 15) == 0) {{
+        dim3 grid((rows + 7) / 8), block(128);
+        if (has_sc && out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 16, true, true, USE_V4><<<grid, block, 0, st>>>(xq, xs, qp, df, b16, b32, out_ptr, rows, ng, bias_kind, softcap); }}
+        else if (out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 16, false, true, USE_V4><<<grid, block, 0, st>>>(xq, xs, qp, df, b16, b32, out_ptr, rows, ng, bias_kind, softcap); }}
+        else {{ gemv_t1_p2_sd4_kernel<4, 16, false, false, USE_V4><<<grid, block, 0, st>>>(xq, xs, qp, df, b16, b32, out_ptr, rows, ng, bias_kind, softcap); }}
+    }} else {{
+        dim3 grid((rows + 15) / 16), block(128);
+        if (has_sc && out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 8, true, true, USE_V4><<<grid, block, 0, st>>>(xq, xs, qp, df, b16, b32, out_ptr, rows, ng, bias_kind, softcap); }}
+        else if (out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 8, false, true, USE_V4><<<grid, block, 0, st>>>(xq, xs, qp, df, b16, b32, out_ptr, rows, ng, bias_kind, softcap); }}
+        else {{ gemv_t1_p2_sd4_kernel<4, 8, false, false, USE_V4><<<grid, block, 0, st>>>(xq, xs, qp, df, b16, b32, out_ptr, rows, ng, bias_kind, softcap); }}
+    }}
+}}
+
 torch::Tensor gemv_t1_hip(
     torch::Tensor x_bf16, torch::Tensor qp, torch::Tensor df,
-    c10::optional<torch::Tensor> bias, bool is_p4, float softcap, bool out_fp32, bool use_sd4_p2
+    c10::optional<torch::Tensor> bias, bool is_p4, float softcap, bool out_fp32, bool use_sd4_p2, bool use_v4 = false
 ) {{
     const int rows = qp.size(0), ng = df.size(1), cols = ng * 32;
     auto out = torch::empty({{rows}}, x_bf16.options().dtype(out_fp32 ? torch::kFloat32 : torch::kBFloat16));
@@ -1948,26 +1977,15 @@ torch::Tensor gemv_t1_hip(
     }}
     const bool has_sc = (softcap > 0.0f);
 
-    if (!is_p4 && use_sd4_p2) {{
+    if (!is_p4 && (use_sd4_p2 || use_v4)) {{
         auto xq = torch::empty({{cols}}, x_bf16.options().dtype(torch::kInt8));
         auto xs = torch::empty({{ng}}, x_bf16.options().dtype(torch::kFloat16));
         quant_x_q8_g32_kernel<<<(ng + 7) / 8, 256, 0, st>>>(
             reinterpret_cast<const uint16_t*>(x_bf16.data_ptr()), xq.data_ptr<int8_t>(), reinterpret_cast<__half*>(xs.data_ptr()), ng);
-        if ((ng & 31) == 0 && rows >= 1024) {{
-            dim3 grid((rows + 3) / 4), block(128);
-            if (has_sc && out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 32, true, true><<<grid, block, 0, st>>>(xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap); }}
-            else if (out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 32, false, true><<<grid, block, 0, st>>>(xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap); }}
-            else {{ gemv_t1_p2_sd4_kernel<4, 32, false, false><<<grid, block, 0, st>>>(xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap); }}
-        }} else if ((ng & 15) == 0) {{
-            dim3 grid((rows + 7) / 8), block(128);
-            if (has_sc && out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 16, true, true><<<grid, block, 0, st>>>(xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap); }}
-            else if (out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 16, false, true><<<grid, block, 0, st>>>(xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap); }}
-            else {{ gemv_t1_p2_sd4_kernel<4, 16, false, false><<<grid, block, 0, st>>>(xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap); }}
+        if (use_v4) {{
+            _launch_gemv_t1_p2_sd4<true>(st, xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap, has_sc, out_fp32);
         }} else {{
-            dim3 grid((rows + 15) / 16), block(128);
-            if (has_sc && out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 8, true, true><<<grid, block, 0, st>>>(xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap); }}
-            else if (out_fp32) {{ gemv_t1_p2_sd4_kernel<4, 8, false, true><<<grid, block, 0, st>>>(xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap); }}
-            else {{ gemv_t1_p2_sd4_kernel<4, 8, false, false><<<grid, block, 0, st>>>(xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap); }}
+            _launch_gemv_t1_p2_sd4<false>(st, xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), qp.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(df.data_ptr()), b16, b32, out.data_ptr(), rows, ng, bias_kind, softcap, has_sc, out_fp32);
         }}
         return out;
     }}
@@ -2166,12 +2184,46 @@ torch::Tensor o_proj_conv_res_t1_p2_hip(
     return out;
 }}
 
+template <bool GU_V4>
+static inline void _launch_moe_gu_p2_t1(
+    hipStream_t st, dim3 g_gu,
+    const int8_t* xq_ptr, const __half* xs_ptr, const uint8_t* gu_q, const __half* gu_d,
+    const int64_t* e_ids, int8_t* hq, __half* hs,
+    int I_dim, int ng_gu, int ne, int64_t stride_qe, int64_t stride_de, float g_cap, float u_cap
+) {{
+    if (ng_gu == 72 && (I_dim & 31) == 0) {{
+        moe_gu_act_q8_t1_p2_w32_kernel<GU_V4><<<g_gu, 256, 0, st>>>(
+            xq_ptr, xs_ptr, gu_q, gu_d, e_ids, hq, hs, I_dim, ng_gu, ne, stride_qe, stride_de, g_cap, u_cap);
+    }} else {{
+        moe_gu_act_q8_t1_sd4_kernel<8, false, GU_V4><<<g_gu, 256, 0, st>>>(
+            xq_ptr, xs_ptr, gu_q, gu_d, e_ids, hq, hs, I_dim, ng_gu, ne, stride_qe, stride_de, g_cap, u_cap);
+    }}
+}}
+
+template <bool CONV_FP32, bool DN_V4>
+static inline void _launch_moe_dn_p2_t1(
+    hipStream_t st,
+    const int8_t* hq, const __half* hs, const uint8_t* dn_q, const __half* dn_d,
+    const int64_t* e_ids, const float* w_tok, void* conv_st, const float* conv_w, const float* res_fp32, uint16_t* out,
+    int H_dim, int I_dim, int ng_dn, int ne, int64_t stride_qe, int64_t stride_de, float inv_s5
+) {{
+    if (ng_dn == 36) {{
+        dim3 g_dn2((H_dim + 7) / 8);
+        moe_dn_fused_t1_p2_r2_kernel<CONV_FP32, DN_V4><<<g_dn2, 128, 0, st>>>(
+            hq, hs, dn_q, dn_d, e_ids, w_tok, conv_st, conv_w, res_fp32, out, H_dim, I_dim, ng_dn, ne, stride_qe, stride_de, inv_s5);
+    }} else {{
+        dim3 g_dn((H_dim + 3) / 4);
+        moe_dn_fused_t1_sd4_kernel<4, false, CONV_FP32, DN_V4><<<g_dn, 128, 0, st>>>(
+            hq, hs, dn_q, dn_d, e_ids, w_tok, conv_st, conv_w, res_fp32, out, H_dim, I_dim, ng_dn, ne, stride_qe, stride_de, inv_s5);
+    }}
+}}
+
 static inline torch::Tensor _launch_moe_gu_dn_t1_sd4_core(
     const int8_t* xq_ptr, const __half* xs_ptr, const torch::TensorOptions& bf16_opts,
     torch::Tensor gu_q, torch::Tensor gu_d, torch::Tensor dn_q, torch::Tensor dn_d,
     torch::Tensor e_ids, torch::Tensor w_tok,
     torch::Tensor conv_st, torch::Tensor conv_w, torch::Tensor res_fp32,
-    int I_dim, float g_cap, float u_cap, bool gu_p4, bool dn_p4
+    int I_dim, float g_cap, float u_cap, bool gu_p4, bool dn_p4, bool gu_v4 = false, bool dn_v4 = false
 ) {{
     auto e_c = e_ids.contiguous();
     auto w_c = w_tok.contiguous();
@@ -2189,40 +2241,35 @@ static inline torch::Tensor _launch_moe_gu_dn_t1_sd4_core(
             gu_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(gu_d.data_ptr()),
             e_c.data_ptr<int64_t>(), hq.data_ptr<int8_t>(), reinterpret_cast<__half*>(hs.data_ptr()),
             I_dim, ng_gu, ne, gu_q.stride(0), gu_d.stride(0), g_cap, u_cap);
-    }} else if (ng_gu == 72 && (I_dim & 31) == 0) {{
-        moe_gu_act_q8_t1_p2_w32_kernel<<<g_gu, 256, 0, st>>>(
-            xq_ptr, xs_ptr,
-            gu_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(gu_d.data_ptr()),
+    }} else if (gu_v4) {{
+        _launch_moe_gu_p2_t1<true>(
+            st, g_gu, xq_ptr, xs_ptr, gu_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(gu_d.data_ptr()),
             e_c.data_ptr<int64_t>(), hq.data_ptr<int8_t>(), reinterpret_cast<__half*>(hs.data_ptr()),
             I_dim, ng_gu, ne, gu_q.stride(0), gu_d.stride(0), g_cap, u_cap);
     }} else {{
-        moe_gu_act_q8_t1_sd4_kernel<8, false><<<g_gu, 256, 0, st>>>(
-            xq_ptr, xs_ptr,
-            gu_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(gu_d.data_ptr()),
+        _launch_moe_gu_p2_t1<false>(
+            st, g_gu, xq_ptr, xs_ptr, gu_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(gu_d.data_ptr()),
             e_c.data_ptr<int64_t>(), hq.data_ptr<int8_t>(), reinterpret_cast<__half*>(hs.data_ptr()),
             I_dim, ng_gu, ne, gu_q.stride(0), gu_d.stride(0), g_cap, u_cap);
     }}
 
     auto out = torch::empty({{1, 1, H_dim}}, bf16_opts.dtype(torch::kBFloat16));
     const float inv_s5 = 1.0f / sqrtf(5.0f);
-    if (!dn_p4 && ng_dn == 36) {{
-        dim3 g_dn2((H_dim + 7) / 8);
-        if (conv_f32) {{
-            moe_dn_fused_t1_p2_r2_kernel<true><<<g_dn2, 128, 0, st>>>(hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
-        }} else {{
-            moe_dn_fused_t1_p2_r2_kernel<false><<<g_dn2, 128, 0, st>>>(hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
-        }}
-    }} else {{
+    if (dn_p4) {{
         dim3 g_dn((H_dim + 3) / 4);
-        if (dn_p4 && conv_f32) {{
+        if (conv_f32) {{
             moe_dn_fused_t1_sd4_kernel<4, true, true><<<g_dn, 128, 0, st>>>(hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
-        }} else if (dn_p4 && !conv_f32) {{
-            moe_dn_fused_t1_sd4_kernel<4, true, false><<<g_dn, 128, 0, st>>>(hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
-        }} else if (!dn_p4 && conv_f32) {{
-            moe_dn_fused_t1_sd4_kernel<4, false, true><<<g_dn, 128, 0, st>>>(hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
         }} else {{
-            moe_dn_fused_t1_sd4_kernel<4, false, false><<<g_dn, 128, 0, st>>>(hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
+            moe_dn_fused_t1_sd4_kernel<4, true, false><<<g_dn, 128, 0, st>>>(hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
         }}
+    }} else if (conv_f32 && dn_v4) {{
+        _launch_moe_dn_p2_t1<true, true>(st, hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
+    }} else if (conv_f32 && !dn_v4) {{
+        _launch_moe_dn_p2_t1<true, false>(st, hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
+    }} else if (!conv_f32 && dn_v4) {{
+        _launch_moe_dn_p2_t1<false, true>(st, hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
+    }} else {{
+        _launch_moe_dn_p2_t1<false, false>(st, hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()), dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()), e_c.data_ptr<int64_t>(), w_c.data_ptr<float>(), conv_st.data_ptr(), conv_w.data_ptr<float>(), res_fp32.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()), H_dim, I_dim, ng_dn, ne, dn_q.stride(0), dn_d.stride(0), inv_s5);
     }}
     return out;
 }}
@@ -2232,11 +2279,11 @@ torch::Tensor moe_gu_dn_fused_t1_sd4_preq_hip(
     torch::Tensor dn_q, torch::Tensor dn_d,
     torch::Tensor e_ids, torch::Tensor w_tok,
     torch::Tensor conv_st, torch::Tensor conv_w, torch::Tensor res_fp32,
-    int I_dim, float g_cap, float u_cap, bool gu_p4, bool dn_p4
+    int I_dim, float g_cap, float u_cap, bool gu_p4, bool dn_p4, bool gu_v4 = false, bool dn_v4 = false
 ) {{
     return _launch_moe_gu_dn_t1_sd4_core(
         x_q8.data_ptr<int8_t>(), reinterpret_cast<const __half*>(x_sc.data_ptr()), x_q8.options(),
-        gu_q, gu_d, dn_q, dn_d, e_ids, w_tok, conv_st, conv_w, res_fp32, I_dim, g_cap, u_cap, gu_p4, dn_p4);
+        gu_q, gu_d, dn_q, dn_d, e_ids, w_tok, conv_st, conv_w, res_fp32, I_dim, g_cap, u_cap, gu_p4, dn_p4, gu_v4, dn_v4);
 }}
 
 torch::Tensor moe_gu_dn_fused_t1_sd4_hip(
@@ -2244,7 +2291,7 @@ torch::Tensor moe_gu_dn_fused_t1_sd4_hip(
     torch::Tensor dn_q, torch::Tensor dn_d,
     torch::Tensor e_ids, torch::Tensor w_tok,
     torch::Tensor conv_st, torch::Tensor conv_w, torch::Tensor res_fp32,
-    int I_dim, float g_cap, float u_cap, bool gu_p4, bool dn_p4
+    int I_dim, float g_cap, float u_cap, bool gu_p4, bool dn_p4, bool gu_v4 = false, bool dn_v4 = false
 ) {{
     auto x_c = x_bf16.contiguous();
     const int H_dim = dn_q.size(1), ng_gu = gu_d.size(2);
@@ -2255,7 +2302,7 @@ torch::Tensor moe_gu_dn_fused_t1_sd4_hip(
         reinterpret_cast<const uint16_t*>(x_c.data_ptr()), xq.data_ptr<int8_t>(), reinterpret_cast<__half*>(xs.data_ptr()), ng_gu);
     return _launch_moe_gu_dn_t1_sd4_core(
         xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()), x_c.options(),
-        gu_q, gu_d, dn_q, dn_d, e_ids, w_tok, conv_st, conv_w, res_fp32, I_dim, g_cap, u_cap, gu_p4, dn_p4);
+        gu_q, gu_d, dn_q, dn_d, e_ids, w_tok, conv_st, conv_w, res_fp32, I_dim, g_cap, u_cap, gu_p4, dn_p4, gu_v4, dn_v4);
 }}
 
 torch::Tensor moe_dn_fused_t1_hip(
@@ -2434,7 +2481,7 @@ std::vector<torch::Tensor> gemm_p4_kv_batched_t5_sd4(
 torch::Tensor moe_t5_dedup_sd4(
     torch::Tensor x_bf16, torch::Tensor gu_q, torch::Tensor gu_d,
     torch::Tensor dn_q, torch::Tensor dn_d, torch::Tensor e_ids,
-    int I_dim, float g_cap, float u_cap, bool gu_p4, bool dn_p4
+    int I_dim, float g_cap, float u_cap, bool gu_p4, bool dn_p4, bool gu_v4 = false, bool dn_v4 = false
 ) {{
     auto x_c = x_bf16.contiguous();
     auto e_c = e_ids.contiguous();
@@ -2458,7 +2505,15 @@ torch::Tensor moe_t5_dedup_sd4(
     auto hq = torch::empty({{M, K, I_dim}}, x_c.options().dtype(torch::kInt8));
     auto hs = torch::empty({{M, K, ng_dn}}, x_c.options().dtype(torch::kFloat16));
     if (gu_p4) {{
-        moe_gu_dedup_t5_sd4_q8out_kernel<5, 8, true><<<dim3((I_dim + 31) / 32, M * K), 256, 0, st>>>(
+        moe_gu_dedup_t5_sd4_q8out_kernel<5, 8, true, false><<<dim3((I_dim + 31) / 32, M * K), 256, 0, st>>>(
+            xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()),
+            gu_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(gu_d.data_ptr()),
+            uniq_e.data_ptr<int32_t>(), reinterpret_cast<const uint32_t*>(tok_mask.data_ptr()),
+            tok_kpos.data_ptr<int8_t>(), n_uniq.data_ptr<int32_t>(),
+            hq.data_ptr<int8_t>(), reinterpret_cast<__half*>(hs.data_ptr()),
+            I_dim, H, ng_gu, gu_q.stride(0), gu_d.stride(0), g_cap, u_cap);
+    }} else if (gu_v4) {{
+        moe_gu_dedup_t5_sd4_q8out_kernel<5, 8, false, true><<<dim3((I_dim + 31) / 32, M * K), 256, 0, st>>>(
             xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()),
             gu_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(gu_d.data_ptr()),
             uniq_e.data_ptr<int32_t>(), reinterpret_cast<const uint32_t*>(tok_mask.data_ptr()),
@@ -2466,7 +2521,7 @@ torch::Tensor moe_t5_dedup_sd4(
             hq.data_ptr<int8_t>(), reinterpret_cast<__half*>(hs.data_ptr()),
             I_dim, H, ng_gu, gu_q.stride(0), gu_d.stride(0), g_cap, u_cap);
     }} else {{
-        moe_gu_dedup_t5_sd4_q8out_kernel<5, 8, false><<<dim3((I_dim + 31) / 32, M * K), 256, 0, st>>>(
+        moe_gu_dedup_t5_sd4_q8out_kernel<5, 8, false, false><<<dim3((I_dim + 31) / 32, M * K), 256, 0, st>>>(
             xq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(xs.data_ptr()),
             gu_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(gu_d.data_ptr()),
             uniq_e.data_ptr<int32_t>(), reinterpret_cast<const uint32_t*>(tok_mask.data_ptr()),
@@ -2477,14 +2532,21 @@ torch::Tensor moe_t5_dedup_sd4(
 
     auto out = torch::empty({{M, K, H}}, x_c.options().dtype(torch::kFloat32));
     if (dn_p4) {{
-        moe_dn_dedup_t5_sd4_kernel<4, 5, 8, true><<<dim3((H + 31) / 32, M * K), 128, 0, st>>>(
+        moe_dn_dedup_t5_sd4_kernel<4, 5, 8, true, false><<<dim3((H + 31) / 32, M * K), 128, 0, st>>>(
+            hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()),
+            dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()),
+            uniq_e.data_ptr<int32_t>(), reinterpret_cast<const uint32_t*>(tok_mask.data_ptr()),
+            tok_kpos.data_ptr<int8_t>(), n_uniq.data_ptr<int32_t>(),
+            out.data_ptr<float>(), H, I_dim, ng_dn, dn_q.stride(0), dn_d.stride(0));
+    }} else if (dn_v4) {{
+        moe_dn_dedup_t5_sd4_kernel<4, 5, 8, false, true><<<dim3((H + 31) / 32, M * K), 128, 0, st>>>(
             hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()),
             dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()),
             uniq_e.data_ptr<int32_t>(), reinterpret_cast<const uint32_t*>(tok_mask.data_ptr()),
             tok_kpos.data_ptr<int8_t>(), n_uniq.data_ptr<int32_t>(),
             out.data_ptr<float>(), H, I_dim, ng_dn, dn_q.stride(0), dn_d.stride(0));
     }} else {{
-        moe_dn_dedup_t5_sd4_kernel<4, 5, 8, false><<<dim3((H + 31) / 32, M * K), 128, 0, st>>>(
+        moe_dn_dedup_t5_sd4_kernel<4, 5, 8, false, false><<<dim3((H + 31) / 32, M * K), 128, 0, st>>>(
             hq.data_ptr<int8_t>(), reinterpret_cast<const __half*>(hs.data_ptr()),
             dn_q.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(dn_d.data_ptr()),
             uniq_e.data_ptr<int32_t>(), reinterpret_cast<const uint32_t*>(tok_mask.data_ptr()),
@@ -2587,13 +2649,28 @@ torch::Tensor o_proj_conv_res_t5_sd4(
 }}
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
-    m.def("gemv_t1_hip", &gemv_t1_hip);
+    m.def("gemv_t1_hip", &gemv_t1_hip,
+          pybind11::arg("x_bf16"), pybind11::arg("qp"), pybind11::arg("df"),
+          pybind11::arg("bias"), pybind11::arg("is_p4"), pybind11::arg("softcap"),
+          pybind11::arg("out_fp32"), pybind11::arg("use_sd4_p2"), pybind11::arg("use_v4") = false);
     m.def("gemv_p4_kv_batched_t1_hip", &gemv_p4_kv_batched_t1_hip);
     m.def("gemv_p4_qkv3_kv_fused_t1_hip", &gemv_p4_qkv3_kv_fused_t1_hip);
     m.def("o_proj_conv_res_t1_hip", &o_proj_conv_res_t1_hip);
     m.def("o_proj_conv_res_t1_p2_hip", &o_proj_conv_res_t1_p2_hip);
-    m.def("moe_gu_dn_fused_t1_sd4_hip", &moe_gu_dn_fused_t1_sd4_hip);
-    m.def("moe_gu_dn_fused_t1_sd4_preq_hip", &moe_gu_dn_fused_t1_sd4_preq_hip);
+    m.def("moe_gu_dn_fused_t1_sd4_hip", &moe_gu_dn_fused_t1_sd4_hip,
+          pybind11::arg("x_bf16"), pybind11::arg("gu_q"), pybind11::arg("gu_d"),
+          pybind11::arg("dn_q"), pybind11::arg("dn_d"), pybind11::arg("e_ids"),
+          pybind11::arg("w_tok"), pybind11::arg("conv_st"), pybind11::arg("conv_w"),
+          pybind11::arg("res_fp32"), pybind11::arg("I_dim"), pybind11::arg("g_cap"),
+          pybind11::arg("u_cap"), pybind11::arg("gu_p4"), pybind11::arg("dn_p4"),
+          pybind11::arg("gu_v4") = false, pybind11::arg("dn_v4") = false);
+    m.def("moe_gu_dn_fused_t1_sd4_preq_hip", &moe_gu_dn_fused_t1_sd4_preq_hip,
+          pybind11::arg("x_q8"), pybind11::arg("x_sc"), pybind11::arg("gu_q"),
+          pybind11::arg("gu_d"), pybind11::arg("dn_q"), pybind11::arg("dn_d"),
+          pybind11::arg("e_ids"), pybind11::arg("w_tok"), pybind11::arg("conv_st"),
+          pybind11::arg("conv_w"), pybind11::arg("res_fp32"), pybind11::arg("I_dim"),
+          pybind11::arg("g_cap"), pybind11::arg("u_cap"), pybind11::arg("gu_p4"),
+          pybind11::arg("dn_p4"), pybind11::arg("gu_v4") = false, pybind11::arg("dn_v4") = false);
     m.def("moe_dn_fused_t1_hip", &moe_dn_fused_t1_hip);
     m.def("msg_gate_hip", &msg_gate_hip);
     m.def("quant_x_q8", &quant_x_q8);
@@ -2601,7 +2678,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
     m.def("gemm_p4_kv_batched_t5_sd4", &gemm_p4_kv_batched_t5_sd4);
     m.def("gemm_p4_qkv3_kv_fused_t5_sd4", &gemm_p4_qkv3_kv_fused_t5_sd4);
     m.def("o_proj_conv_res_t5_sd4", &o_proj_conv_res_t5_sd4);
-    m.def("moe_t5_dedup_sd4", &moe_t5_dedup_sd4);
+    m.def("moe_t5_dedup_sd4", &moe_t5_dedup_sd4,
+          pybind11::arg("x_bf16"), pybind11::arg("gu_q"), pybind11::arg("gu_d"),
+          pybind11::arg("dn_q"), pybind11::arg("dn_d"), pybind11::arg("e_ids"),
+          pybind11::arg("I_dim"), pybind11::arg("g_cap"), pybind11::arg("u_cap"),
+          pybind11::arg("gu_p4"), pybind11::arg("dn_p4"),
+          pybind11::arg("gu_v4") = false, pybind11::arg("dn_v4") = false);
 }}
 """
 
@@ -2611,7 +2693,7 @@ _EXT_TRIED = False
 
 
 def get_hip_rdna4_ext():
-    """Lazy-compiles (once into `~/.cache/prime_quant_hip`) and returns the native RDNA4 HIP C++ v6 extension."""
+    """Lazy-compiles (once into `~/.cache/prime_quant_hip`) and returns the native RDNA4 HIP C++ v8 extension."""
     global _EXT, _EXT_TRIED
     if _EXT_TRIED:
         return _EXT
@@ -2628,7 +2710,7 @@ def get_hip_rdna4_ext():
         props = torch.cuda.get_device_properties(0)
         arch = getattr(props, "gcnArchName", "gfx1200").split(":")[0] or "gfx1200"
         _EXT = load_inline(
-            name=f"prime_quant_hip_rdna4_{arch}_v7",
+            name=f"prime_quant_hip_rdna4_{arch}_v8",
             cpp_sources="",
             cuda_sources=_build_hip_source(),
             extra_cuda_cflags=["-O3", f"--offload-arch={arch}"],

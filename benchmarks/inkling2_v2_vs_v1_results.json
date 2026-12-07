@@ -1,0 +1,66 @@
+{
+  "v2_p2_v4_quality_t1": {
+    "ckpt": "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors",
+    "file_mb": 8829.25,
+    "resident_vram_mb": 8829.03,
+    "ppl": 2.3135,
+    "loss": 0.8388,
+    "mmlu_57_pct": 82.46,
+    "gsm8k_20": "19/20",
+    "gsm8k_20_pct": 95.0,
+    "humaneval_16": "14/16",
+    "humaneval_16_pct": 87.5,
+    "gsm_tok_s": 97.98,
+    "he_tok_s": 97.87
+  },
+  "v2_prod_spec_kan": {
+    "resident_vram_mb": 8829.03,
+    "file_mb": 8829.25,
+    "can_speculative": true,
+    "he16_spec_kan": "15/16",
+    "he16_spec_tok_s": 132.87,
+    "he16_spec_tokens": 2449,
+    "he16_total_tokens": 4074,
+    "sanity": [
+      {
+        "tokens": 320,
+        "tok_s": 96.44,
+        "prefill_ms": 858.0,
+        "spec_tokens": 85,
+        "ans_preview": "Here's a refactored version with type annotations, a cleaner structure, and a generic type parameter:\n\n```python\nfrom typing import Generic, TypeVar, Optional\nfrom collections import OrderedDict\n\nT = TypeVar(\"T\")\n\nclass "
+      },
+      {
+        "tokens": 159,
+        "tok_s": 100.7,
+        "prefill_ms": 889.4,
+        "spec_tokens": 43,
+        "ans_preview": "Time required = distance \u00f7 speed  \n= 180 km \u00f7 72 km/h  \n= 2.5 h = 2 h 30 min  \n\nDeparture: 09:15  \nArrival: 09:15 + 2:30 = 11:45  \n\n\\boxed{11:45}"
+      }
+    ]
+  },
+  "v1_prod_spec_kan": {
+    "resident_vram_mb": 8829.03,
+    "file_mb": 8829.25,
+    "can_speculative": true,
+    "he16_spec_kan": "15/16",
+    "he16_spec_tok_s": 130.28,
+    "he16_spec_tokens": 2341,
+    "he16_total_tokens": 3960,
+    "sanity": [
+      {
+        "tokens": 320,
+        "tok_s": 104.19,
+        "prefill_ms": 845.7,
+        "spec_tokens": 107,
+        "ans_preview": "Here's a refactored `CacheManager` with type annotations and a cleaner design:\n\n```python\nfrom typing import Generic, TypeVar, Optional\n\nT = TypeVar(\"T\")\n\nclass CacheManager(Generic[T]):\n    def __init__(self, max_size: "
+      },
+      {
+        "tokens": 163,
+        "tok_s": 105.47,
+        "prefill_ms": 893.2,
+        "spec_tokens": 54,
+        "ans_preview": "Time needed = distance \u00f7 speed = 180 km \u00f7 72 km/h = 2.5 h = 2 h 30 min.\n\nStart time: 09:15  \nAdd 2 h 30 min: 09:15 + 2:30 = 11:45\n\n\\boxed{11:45}"
+      }
+    ]
+  }
+}

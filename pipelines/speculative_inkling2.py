@@ -540,6 +540,7 @@ def _fast_decoder_layer_verify_t5(
         mlp_bf16, exp.gu_q, exp.gu_d, exp.dn_q, exp.dn_d, top_k_i,
         exp.intermediate_dim, float(exp._fused_act[0]), float(exp._fused_act[1]),
         exp.fmt == "p4_0", exp.dn_fmt == "p4_0",
+        exp.fmt == "p2_v4", exp.dn_fmt == "p2_v4",
     )
     return moe_reduce_conv_res_verify_triton(
         mkh_f32, top_k_i, top_k_w, c3_st, c3_hist, layer.post_mlp_convolution._w2d, res_fp32, exp.num_experts

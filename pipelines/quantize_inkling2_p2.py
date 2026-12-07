@@ -52,11 +52,14 @@ from prime_quant import (
     P4_LUT_LIST,
     PrimeLiveMoEExperts,
     PrimeLiveModule,
+    block_gptq_p2_v4,
     gptq_quantize_prime,
     load_prime_safetensors,
     pack_p2_u8,
     pack_p4_u8,
     prepare_gptq_hessian,
+    prepare_p2_v4_block_gptq,
+    quantize_p2_v4_weighted,
     quantize_pack_prime_fast,
     save_prime_safetensors,
     set_submod,
@@ -431,17 +434,82 @@ def quantize_3d_experts_bank(
     H_shared: Optional[torch.Tensor] = None,
     h_diag_per_expert: Optional[torch.Tensor] = None,
     max_frob_ratio: Optional[float] = 1.35,
+    double_quant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, float]:
     """
     Quantizes a 3D MoE tensor `[E, rows, cols]` in batched GPU chunks:
-      - If `H_shared` (`[cols, cols]`) is provided: runs full Schur-Metric Cholesky-GPTQ.
+      - If `fmt == "p2_v4"`: runs 4D Gaussian VQ (`block_gptq_p2_v4` if `H_shared`, `quantize_p2_v4_weighted` if `h_diag_per_expert`, else unweighted).
+      - Else if `H_shared` (`[cols, cols]`) is provided: runs full Schur-Metric Cholesky-GPTQ.
       - Else if `h_diag_per_expert` (`[E, cols]`) is provided: runs batched per-expert diagonal-Hessian Lloyd-Max.
       - Else: runs fused GPU isotropic multi-ratio Lloyd-Max + bit-pack + exact FP64 SNR (`quantize_pack_prime_fast`).
     """
     E, rows, cols = w_3d.shape
     assert cols % group_size == 0, f"cols={cols} must be divisible by group_size={group_size}"
-    pack_div = 4 if fmt in ("p2_0", "q2_0") else 2
+    pack_div = 4 if fmt in ("p2_0", "q2_0", "p2_v4") else 2
     n_groups = cols // group_size
+
+    if fmt == "p2_v4":
+        q_pack = torch.empty((E, rows, cols // pack_div), dtype=torch.uint8, device="cpu")
+        d_f16 = torch.empty((E, rows, n_groups), dtype=torch.float16, device="cpu")
+        h_gu_diag = None
+        if H_shared is not None and h_diag_per_expert is None:
+            hd_raw = torch.diagonal(H_shared.float()).clamp(min=1e-8).to(device=device)
+            h_gu_diag = (hd_raw / hd_raw.mean().clamp(min=1e-8)).clamp(0.15, 20.0).contiguous()
+
+        sig_sq = 0.0
+        err_sq = 0.0
+        chunk_sz = 16 if (h_gu_diag is not None or h_diag_per_expert is not None) else 32
+        for e0 in range(0, E, chunk_sz):
+            e1 = min(e0 + chunk_sz, E)
+            n_e = e1 - e0
+            w_sub = w_3d[e0:e1].reshape(n_e * rows, cols)
+            w_ref = w_sub.to(device=device, dtype=torch.float32)
+            if h_gu_diag is not None:
+                qp, dc, w_deq = quantize_p2_v4_weighted(
+                    w_ref,
+                    h_diag=h_gu_diag,
+                    group_size=group_size,
+                    n_iters=2,
+                    max_frob_ratio=None,
+                    double_quant=double_quant,
+                    device=device,
+                )
+            elif h_diag_per_expert is not None:
+                h_exp = (
+                    h_diag_per_expert[e0:e1]
+                    .to(device=device, dtype=torch.float32)
+                    .unsqueeze(1)
+                    .expand(n_e, rows, cols)
+                    .reshape(n_e * rows, cols)
+                )
+                qp, dc, w_deq = quantize_p2_v4_weighted(
+                    w_ref,
+                    h_diag=h_exp,
+                    group_size=group_size,
+                    n_iters=2,
+                    max_frob_ratio=None,
+                    double_quant=double_quant,
+                    device=device,
+                )
+            else:
+                qp, dc, w_deq = quantize_p2_v4_weighted(
+                    w_ref,
+                    h_diag=None,
+                    group_size=group_size,
+                    n_iters=2,
+                    max_frob_ratio=None,
+                    double_quant=double_quant,
+                    device=device,
+                )
+            sig_sq += float(w_ref.pow(2).sum().item())
+            err_sq += float((w_ref - w_deq.float()).pow(2).sum().item())
+            del w_ref, w_deq
+            q_pack[e0:e1].copy_(qp.view(n_e, rows, cols // pack_div))
+            d_f16[e0:e1].copy_(dc.view(n_e, rows, n_groups))
+
+        del h_gu_diag
+        snr_db = 10.0 * math.log10(max(sig_sq, 1e-30) / max(err_sq, 1e-30))
+        return q_pack, d_f16, snr_db
 
     # Zero-copy fused data-free fast path: BF16/FP16 -> packed uint8 + fp16 scales + exact FP64 SNR on GPU!
     if H_shared is None and h_diag_per_expert is None:
@@ -607,7 +675,8 @@ def main() -> None:
     ap.add_argument("--model-path", type=str, default="/data/prime_quant_models/Inkling-2-Mini")
     ap.add_argument("--out-safetensors", type=str, default="/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors")
     ap.add_argument("--report-json", type=str, default=None)
-    ap.add_argument("--expert-fmt", type=str, default="p2_0", choices=["p2_0", "p4_0"])
+    ap.add_argument("--expert-fmt", type=str, default="p2_0", choices=["p2_0", "p2_v4", "p4_0"])
+    ap.add_argument("--double-quant", action="store_true", help="Enable 2.31 bpw INT8 super-block double-quant scales for P2_V4")
     ap.add_argument("--protect-tail-experts", type=int, default=0, help="Legacy: keep final N MoE layers in P4_G32")
     ap.add_argument("--protect-layers", type=str, default="", help="Layer indices or preset (loop|loop_top8|loop_top4|11,16,14,9) to keep full MoE in P4_G32")
     ap.add_argument("--protect-down-layers", type=str, default="", help="Layer indices or preset (loop|loop_top8|loop_top4|all) to keep MoE down_proj ONLY in P4_G32 (+85 MB/layer)")
@@ -690,6 +759,7 @@ def main() -> None:
             device=device,
             H_shared=h_gu,
             max_frob_ratio=args.max_frob_ratio,
+            double_quant=args.double_quant,
         )
         dn_q, dn_d, snr_dn = quantize_3d_experts_bank(
             exp_mod.down_proj.data,
@@ -699,6 +769,7 @@ def main() -> None:
             device=device,
             h_diag_per_expert=h_dn_diag,
             max_frob_ratio=args.max_frob_ratio,
+            double_quant=args.double_quant,
         )
         live_moe = PrimeLiveMoEExperts(
             fmt=gu_fmt,

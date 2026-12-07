@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from .codebooks import P2_LUT_LIST, P4_LUT_LIST, pack_p2_u8, pack_p4_u8, pack_q2_g32
+from .codebooks import P2_LUT_LIST, P2_V4_CB_I8, P4_LUT_LIST, pack_p2_u8, pack_p4_u8, pack_q2_g32
 
 _BYTE_LUT_CACHE: Dict[Tuple[torch.device, torch.dtype, str], torch.Tensor] = {}
 _TRITON_LUT_CACHE: Dict[Tuple[torch.device, str], torch.Tensor] = {}
@@ -96,6 +96,33 @@ try:
         c1 = _tl.load(lut_ptr + ((packed >> 2) & 0x03)) * scale[:, None]
         c2 = _tl.load(lut_ptr + ((packed >> 4) & 0x03)) * scale[:, None]
         c3 = _tl.load(lut_ptr + ((packed >> 6) & 0x03)) * scale[:, None]
+        ce = _tl.interleave(c0, c2)
+        co = _tl.interleave(c1, c3)
+        v_full = _tl.interleave(ce, co).to(out_ptr.dtype.element_ty)
+        offs32 = _tl.arange(0, 32)
+        out_idx = b[:, None] * 32 + offs32[None, :]
+        _tl.store(out_ptr + out_idx, v_full, mask=b_mask[:, None])
+
+    @_triton.jit
+    def _unpack_p2_v4_g32_triton(
+        qp_ptr,
+        df_ptr,
+        lut_ptr,
+        out_ptr,
+        n_blocks,
+        BLOCK_B: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0)
+        b = pid * BLOCK_B + _tl.arange(0, BLOCK_B)
+        b_mask = b < n_blocks
+        scale = _tl.load(df_ptr + b, mask=b_mask, other=0.0).to(_tl.float32)
+        offs8 = _tl.arange(0, 8)
+        byte_idx = b[:, None] * 8 + offs8[None, :]
+        base = _tl.load(qp_ptr + byte_idx, mask=b_mask[:, None], other=0).to(_tl.int32) * 4
+        c0 = _tl.load(lut_ptr + base + 0) * scale[:, None]
+        c1 = _tl.load(lut_ptr + base + 1) * scale[:, None]
+        c2 = _tl.load(lut_ptr + base + 2) * scale[:, None]
+        c3 = _tl.load(lut_ptr + base + 3) * scale[:, None]
         ce = _tl.interleave(c0, c2)
         co = _tl.interleave(c1, c3)
         v_full = _tl.interleave(ce, co).to(out_ptr.dtype.element_ty)
@@ -602,6 +629,10 @@ def _get_triton_lut(device: torch.device, fmt: str = "p4_0") -> torch.Tensor:
             vals = P4_LUT_LIST
         elif fmt == "p2_0":
             vals = P2_LUT_LIST
+        elif fmt == "p2_v4":
+            lut = torch.tensor(P2_V4_CB_I8, device=device, dtype=torch.float32).reshape(-1).contiguous()
+            _TRITON_LUT_CACHE[key] = lut
+            return lut
         else:
             vals = [-2.0, -1.0, 0.0, 1.0]
         lut = torch.tensor(vals, device=device, dtype=torch.float32).contiguous()
@@ -638,18 +669,28 @@ def _gemv_prime_g32_fast(
         and x_c.dtype == torch.bfloat16
         and cols_real == pcols
         and (pcols & 31) == 0
-        and fmt in ("p4_0", "p2_0")
+        and fmt in ("p4_0", "p2_0", "p2_v4")
         and (out_dtype is None or out_dtype in (torch.bfloat16, torch.float32))
         and (bias is None or bias.dtype in (torch.bfloat16, torch.float32))
     ):
         hip_ext = _get_hip_rdna4_cached()
         if hip_ext is not None:
-            # P4 uses bit-exact LDS fdot2 (250-308 GB/s); large P2 uses RDNA4 sudot4 (281 GB/s, 1.77x over P4!)
-            use_sd4_p2 = (fmt == "p2_0") and (rows >= 1024) and (pcols >= 1024) and (os.environ.get("PRIME_HIP_P2_FDOT2", "0") != "1")
+            # P4 uses bit-exact LDS fdot2; P2_V4 always & large P2_0 use RDNA4 sudot4
+            use_sd4_p2 = (fmt == "p2_v4") or (
+                (fmt == "p2_0") and (rows >= 1024) and (pcols >= 1024) and (os.environ.get("PRIME_HIP_P2_FDOT2", "0") != "1")
+            )
             return hip_ext.gemv_t1_hip(
                 x_c, qp, df, bias.contiguous() if bias is not None else None,
-                fmt == "p4_0", float(softcap), out_dtype == torch.float32, use_sd4_p2,
+                fmt == "p4_0", float(softcap), out_dtype == torch.float32, use_sd4_p2, fmt == "p2_v4",
             )
+
+    if fmt == "p2_v4":
+        w = _unpack_packed_2d_fast(qp, df, fmt, rows, pcols, 32, x_1d.dtype)[:, :cols_real]
+        b = (bias if bias.dtype == x_1d.dtype else bias.to(x_1d.dtype)) if bias is not None else None
+        y = F.linear(x_c, w, b)
+        if softcap > 0.0:
+            y = torch.tanh(y / float(softcap)) * float(softcap)
+        return y.to(out_dtype) if out_dtype is not None else y
 
     out = torch.empty((rows,), device=qp.device, dtype=x_1d.dtype if out_dtype is None else out_dtype)
     n_groups = pcols // 32
@@ -901,12 +942,12 @@ def _unpack_packed_2d_fast(
     group_size: int,
     target_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Fast Triton (G=32 on CUDA for p4_0/p2_0/q2_0) or byte-LUT fallback unpacker -> [rows, pcols]."""
+    """Fast Triton (G=32 on CUDA for p4_0/p2_0/q2_0/p2_v4) or byte-LUT fallback unpacker -> [rows, pcols]."""
     if (
         _HAS_TRITON_UNPACK
         and qp.is_cuda
         and group_size == 32
-        and fmt in ("p4_0", "p2_0", "q2_0")
+        and fmt in ("p4_0", "p2_0", "q2_0", "p2_v4")
         and target_dtype in (torch.bfloat16, torch.float16, torch.float32)
         and (pcols & 31) == 0
     ):
@@ -919,6 +960,8 @@ def _unpack_packed_2d_fast(
             _unpack_p4_g32_triton[grid](qp_c, df_c, _get_triton_lut(qp.device, "p4_0"), w2, nb, BLOCK_B=32)
         elif fmt == "p2_0":
             _unpack_p2_g32_triton[grid](qp_c, df_c, _get_triton_lut(qp.device, "p2_0"), w2, nb, BLOCK_B=32)
+        elif fmt == "p2_v4":
+            _unpack_p2_v4_g32_triton[grid](qp_c, df_c, _get_triton_lut(qp.device, "p2_v4"), w2, nb, BLOCK_B=32)
         else:
             _unpack_q2_g32_triton[grid](qp_c, df_c, w2, nb, BLOCK_B=32)
         return w2
@@ -964,6 +1007,8 @@ def _get_byte_lut(device: torch.device, dtype: torch.dtype, fmt: str) -> torch.T
             lut = torch.stack(
                 [p2_t[idx & 0x03], p2_t[(idx >> 2) & 0x03], p2_t[(idx >> 4) & 0x03], p2_t[(idx >> 6) & 0x03]], dim=-1
             ).to(device=device, dtype=dtype).contiguous()
+        elif fmt == "p2_v4":
+            lut = torch.tensor(P2_V4_CB_I8, device=device, dtype=dtype).contiguous()
         else:
             p4_t = torch.tensor(P4_LUT_LIST, dtype=torch.float32)
             lut = torch.stack([p4_t[idx & 0x0F], p4_t[(idx >> 4) & 0x0F]], dim=-1).to(device=device, dtype=dtype).contiguous()
@@ -1039,13 +1084,13 @@ class PrimeLiveModule(nn.Module):
         conv_kwargs: Optional[Dict[str, Any]] = None,
     ):
         super().__init__()
-        assert fmt in ("p4_0", "p2_0", "q2_0")
+        assert fmt in ("p4_0", "p2_0", "q2_0", "p2_v4")
         self.op_kind = op_kind
         self.fmt = fmt
         self.orig_shape = orig_shape
         self.rows = q_pack.shape[0]
         self.cols = cols
-        self.pcols = q_pack.shape[1] * (4 if fmt in ("q2_0", "p2_0") else 2)
+        self.pcols = q_pack.shape[1] * (4 if fmt in ("q2_0", "p2_0", "p2_v4") else 2)
         assert d_f16.ndim == 2 and d_f16.shape[0] == self.rows and (self.pcols % d_f16.shape[1] == 0)
         self.group_size = self.pcols // d_f16.shape[1]
         self.tap_perm = tap_perm
@@ -1156,7 +1201,7 @@ class PrimeLiveModule(nn.Module):
             and self.q_pack.is_cuda
             and self.group_size == 32
             and not self.tap_perm
-            and self.fmt in ("p4_0", "p2_0", "q2_0")
+            and (self.fmt in ("p4_0", "p2_0", "q2_0") or (self.fmt == "p2_v4" and _get_hip_rdna4_cached() is not None))
             and dt in (torch.bfloat16, torch.float16, torch.float32)
             and x.numel() == self.cols
         ):
@@ -1200,7 +1245,7 @@ class PrimeLiveMoEExperts(nn.Module):
         import inspect
 
         dn_fmt_eff = fmt if dn_fmt is None else dn_fmt
-        assert fmt in ("p4_0", "p2_0", "q2_0") and dn_fmt_eff in ("p4_0", "p2_0", "q2_0")
+        assert fmt in ("p4_0", "p2_0", "q2_0", "p2_v4") and dn_fmt_eff in ("p4_0", "p2_0", "q2_0", "p2_v4")
         self.fmt = fmt
         self.dn_fmt = dn_fmt_eff
         self.num_experts = int(num_experts)
@@ -1226,8 +1271,8 @@ class PrimeLiveMoEExperts(nn.Module):
         else:
             self._fused_act = None
 
-        gu_pack_mul = 4 if fmt in ("q2_0", "p2_0") else 2
-        dn_pack_mul = 4 if dn_fmt_eff in ("q2_0", "p2_0") else 2
+        gu_pack_mul = 4 if fmt in ("q2_0", "p2_0", "p2_v4") else 2
+        dn_pack_mul = 4 if dn_fmt_eff in ("q2_0", "p2_0", "p2_v4") else 2
         self.gu_rows = int(gu_q.shape[1])
         self.gu_pcols = int(gu_q.shape[2]) * gu_pack_mul
         self.dn_rows = int(dn_q.shape[1])
@@ -1527,6 +1572,8 @@ def save_prime_safetensors(
                 tensors[f"{mname}.__q"] = pack_q2_g32(q_c)
             elif fmt == "p2_0":
                 tensors[f"{mname}.__q"] = pack_p2_u8(q_c)
+            elif fmt == "p2_v4":
+                tensors[f"{mname}.__q"] = q_c.detach().cpu().to(torch.uint8).contiguous()
             else:
                 tensors[f"{mname}.__q"] = pack_p4_u8(q_c)
             tensors[f"{mname}.__d"] = d_c.detach().cpu().to(torch.float16).contiguous()
@@ -1660,7 +1707,7 @@ def load_prime_safetensors(
             if op_kind == "embedding" and hasattr(old_mod, "embed_norm") and old_mod.embed_norm is not None:
                 live_mod.embed_norm = old_mod.embed_norm
             set_submod(skeleton_model, mname, live_mod)
-            if fmt in ("q2_0", "p2_0"):
+            if fmt in ("q2_0", "p2_0", "p2_v4"):
                 n_2bit += 1
             else:
                 n_4bit += 1
@@ -1690,7 +1737,7 @@ def load_prime_safetensors(
                 dn_fmt=dn_fmt,
             ).to(device)
             set_submod(skeleton_model, mname, live_moe)
-            if fmt in ("q2_0", "p2_0") or dn_fmt in ("q2_0", "p2_0"):
+            if fmt in ("q2_0", "p2_0", "p2_v4") or dn_fmt in ("q2_0", "p2_0", "p2_v4"):
                 n_2bit += 1
             else:
                 n_4bit += 1
@@ -2116,7 +2163,7 @@ def load_prime_sharded(
         if op_kind == "embedding" and hasattr(old_mod, "embed_norm") and old_mod.embed_norm is not None:
             live_mod.embed_norm = old_mod.embed_norm
         set_submod(skeleton_model, mname, live_mod)
-        if fmt in ("q2_0", "p2_0"):
+        if fmt in ("q2_0", "p2_0", "p2_v4"):
             n_2bit += 1
         else:
             n_4bit += 1
@@ -2144,7 +2191,7 @@ def load_prime_sharded(
             dn_fmt=dn_fmt,
         ).to(dest)
         set_submod(skeleton_model, mname, live_moe)
-        if fmt in ("q2_0", "p2_0") or dn_fmt in ("q2_0", "p2_0"):
+        if fmt in ("q2_0", "p2_0", "p2_v4") or dn_fmt in ("q2_0", "p2_0", "p2_v4"):
             n_2bit += 1
         else:
             n_4bit += 1
