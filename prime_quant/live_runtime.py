@@ -610,6 +610,8 @@ def _get_triton_lut(device: torch.device, fmt: str = "p4_0") -> torch.Tensor:
 
 
 def _get_hip_rdna4_cached():
+    if getattr(torch.version, "hip", None) is None:
+        return None
     try:
         from prime_quant.hip_rdna4 import get_hip_rdna4_ext
         return get_hip_rdna4_ext()
@@ -922,7 +924,7 @@ def _unpack_packed_2d_fast(
         return w2
 
     lut = _get_byte_lut(qp.device, torch.float32, fmt)
-    cv = F.embedding(qp.to(torch.int32), lut).view(rows, pcols // group_size, group_size)
+    cv = F.embedding(qp.to(torch.long), lut).view(rows, pcols // group_size, group_size)
     return (cv * df.float().unsqueeze(-1)).to(target_dtype).view(rows, pcols)
 
 
@@ -1133,12 +1135,15 @@ class PrimeLiveModule(nn.Module):
                     num_warps=8,
                 )
                 return out
-            qp_s = self.q_pack.index_select(0, flat)
-            df_s = self.d_f16.index_select(0, flat)
+            flat_idx = flat.to(device=self.q_pack.device, dtype=torch.long)
+            qp_s = self.q_pack.index_select(0, flat_idx)
+            df_s = self.d_f16.index_select(0, flat_idx)
             w2 = _unpack_packed_2d_fast(qp_s, df_s, self.fmt, n_sel, self.pcols, self.group_size, self.compute_dtype)
             if self.pcols > self.cols:
                 w2 = w2[:, : self.cols]
             out = w2.view(*x.shape, self.cols)
+            if out.device != x.device:
+                out = out.to(x.device)
             embed_norm = getattr(self, "embed_norm", None)
             if embed_norm is not None:
                 out = embed_norm(out)
@@ -1616,6 +1621,11 @@ def load_prime_safetensors(
                 continue
             mname = mk[4:]
             op_kind, fmt, tap_s, cols_s, shape_s, conv_s = mval.split(";", 5)
+            try:
+                if isinstance(skeleton_model.get_submodule(mname), nn.Embedding):
+                    op_kind = "embedding"
+            except Exception:
+                pass
             tap_perm = bool(int(tap_s))
             cols = int(cols_s)
             orig_shape = tuple(int(x) for x in shape_s.split(","))
@@ -1765,4 +1775,526 @@ def load_prime_safetensors(
         "modules_4bit": n_4bit,
         "resident_vram_mb": round(vram_bytes / 1e6, 2),
         "file_mb": round(os.path.getsize(safetensors_path) / 1e6, 2),
+    }
+
+
+def resolve_prime_device(device: str = "auto") -> str:
+    """Resolves `'auto'` to the best available compute backend (`cuda` [CUDA/ROCm], `mps`, or `cpu`)."""
+    if device and device != "auto":
+        return str(device)
+    if torch.cuda.is_available():
+        return "cuda"
+    mps_be = getattr(torch.backends, "mps", None)
+    if mps_be is not None and mps_be.is_available():
+        return "mps"
+    return "cpu"
+
+
+def _tensor_nbytes(t: torch.Tensor) -> int:
+    return int(t.numel()) * int(t.element_size())
+
+
+def _split_large_tensor_for_shards(
+    key: str, t: torch.Tensor, max_shard_bytes: int
+) -> Tuple[List[Tuple[str, torch.Tensor]], Optional[Dict[str, Any]]]:
+    nbytes = _tensor_nbytes(t)
+    if nbytes <= max_shard_bytes or t.ndim == 0 or t.shape[0] <= 1:
+        return [(key, t.contiguous())], None
+    import math as _math
+
+    target_chunk_bytes = max(int(max_shard_bytes * 0.85), 256 * 1024 * 1024)
+    n_parts = max(2, int(_math.ceil(nbytes / target_chunk_bytes)))
+    n_parts = min(n_parts, int(t.shape[0]))
+    chunks = torch.chunk(t, n_parts, dim=0)
+    parts: List[Tuple[str, torch.Tensor]] = []
+    part_names: List[str] = []
+    for pi, ch in enumerate(chunks):
+        pk = f"{key}.__part_{pi:03d}"
+        part_names.append(pk)
+        parts.append((pk, ch.contiguous()))
+    spec = {
+        "parts": part_names,
+        "shape": list(t.shape),
+        "dtype": str(t.dtype).replace("torch.", ""),
+    }
+    return parts, spec
+
+
+@torch.no_grad()
+def save_prime_sharded(
+    tensors: Dict[str, torch.Tensor],
+    metadata: Dict[str, str],
+    out_dir: str,
+    max_shard_bytes: int = 3_900_000_000,
+    separate_prefixes: Tuple[str, ...] = ("model.language_model.layers.1.ple.ple_embedding.ngram_embedding",),
+) -> Dict[str, Any]:
+    """
+    Writes a PRIME-Quant state dict cleanly into multi-file `.safetensors` shards (`<= max_shard_bytes`
+    each so HuggingFace Hub / Xet uploads stay fast), automatically splitting oversized 2D tensors
+    along `dim=0` and separating CPU-resident prefixes (e.g. PLE n-gram table) into `ple-*.safetensors`.
+    """
+    import json
+
+    os.makedirs(out_dir, exist_ok=True)
+    main_items: List[Tuple[str, torch.Tensor]] = []
+    sep_items: List[Tuple[str, torch.Tensor]] = []
+    split_specs: Dict[str, Dict[str, Any]] = {}
+    total_bytes = 0
+
+    for k in list(tensors.keys()):
+        t = tensors.pop(k).detach().cpu()
+        is_sep = any(k.startswith(pref) for pref in separate_prefixes)
+        items, spec = _split_large_tensor_for_shards(k, t, max_shard_bytes)
+        del t
+        if spec is not None:
+            split_specs[k] = spec
+        for _, pt in items:
+            total_bytes += _tensor_nbytes(pt)
+        if is_sep:
+            sep_items.extend(items)
+        else:
+            main_items.extend(items)
+
+    def _pack_groups(items: List[Tuple[str, torch.Tensor]]) -> List[Dict[str, torch.Tensor]]:
+        groups: List[Dict[str, torch.Tensor]] = []
+        cur: Dict[str, torch.Tensor] = {}
+        cur_b = 0
+        for k, v in items:
+            vb = _tensor_nbytes(v)
+            if cur and cur_b + vb > max_shard_bytes:
+                groups.append(cur)
+                cur = {}
+                cur_b = 0
+            cur[k] = v
+            cur_b += vb
+        if cur:
+            groups.append(cur)
+        return groups
+
+    main_groups = _pack_groups(main_items)
+    sep_groups = _pack_groups(sep_items)
+    main_items.clear()
+    sep_items.clear()
+
+    weight_map: Dict[str, str] = {}
+    shard_sizes: Dict[str, int] = {}
+
+    for gi, grp in enumerate(main_groups):
+        fname = f"model-{gi + 1:05d}-of-{len(main_groups):05d}.safetensors"
+        fpath = os.path.join(out_dir, fname)
+        smeta = {"prime_shard": fname}
+        if gi == 0:
+            smeta.update({str(k): str(v) for k, v in metadata.items()})
+        for tk in grp:
+            weight_map[tk] = fname
+        save_file(grp, fpath, metadata=smeta)
+        shard_sizes[fname] = os.path.getsize(fpath)
+        grp.clear()
+
+    for gi, grp in enumerate(sep_groups):
+        fname = f"ple-{gi + 1:05d}-of-{len(sep_groups):05d}.safetensors"
+        fpath = os.path.join(out_dir, fname)
+        for tk in grp:
+            weight_map[tk] = fname
+        save_file(grp, fpath, metadata={"prime_shard": fname, "role": "cpu_offload_embedding"})
+        shard_sizes[fname] = os.path.getsize(fpath)
+        grp.clear()
+
+    index_obj = {
+        "format": "prime_quant_sharded_v1",
+        "metadata": {str(k): str(v) for k, v in metadata.items()},
+        "weight_map": weight_map,
+        "split_tensors": split_specs,
+        "shard_sizes_bytes": shard_sizes,
+        "total_tensor_bytes": total_bytes,
+    }
+    index_path = os.path.join(out_dir, "prime_index.json")
+    with open(index_path, "w") as f:
+        json.dump(index_obj, f, indent=2)
+    return {
+        "index_path": index_path,
+        "n_model_shards": len(main_groups),
+        "n_ple_shards": len(sep_groups),
+        "total_gb": round(sum(shard_sizes.values()) / 1e9, 3),
+    }
+
+
+def _match_any_pattern(name: str, patterns: Tuple[str, ...]) -> bool:
+    return any(p and p in name for p in patterns)
+
+
+def _layer_idx_from_name(name: str) -> Optional[int]:
+    parts = name.split(".")
+    for i in range(len(parts) - 1):
+        if parts[i] == "layers" and parts[i + 1].isdigit():
+            # Distinguish text backbone layers vs vision blocks/mtp layers
+            if i == 0 or parts[i - 1] in ("language_model", "model"):
+                return int(parts[i + 1])
+    return None
+
+
+def _move_tree_to_device(obj: Any, dev: torch.device) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj if obj.device == dev else obj.to(dev)
+    if isinstance(obj, tuple):
+        return tuple(_move_tree_to_device(x, dev) for x in obj)
+    if isinstance(obj, list):
+        return [_move_tree_to_device(x, dev) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _move_tree_to_device(v, dev) for k, v in obj.items()}
+    return obj
+
+
+@torch.no_grad()
+def load_prime_sharded(
+    skeleton_model: nn.Module,
+    model_dir: str,
+    device: str = "auto",
+    compute_dtype: torch.dtype = torch.bfloat16,
+    cpu_module_patterns: Tuple[str, ...] = ("ple.ple_embedding.ngram_embedding",),
+    max_gpu_vram_gb: Optional[float] = None,
+    install_hybrid_hooks: bool = True,
+) -> Dict[str, Any]:
+    """
+    Hydrates a `torch.device("meta")` sharded PRIME-Quant directory (`prime_index.json`) one shard
+    at a time across `cuda` (NVIDIA/ROCm), `mps`, or `cpu`, keeping `cpu_module_patterns` (e.g.
+    20B PLE n-gram table) on CPU (`0 MB` GPU VRAM) and automatically spilling overflow decoder
+    layers to CPU with device-alignment hooks if GPU VRAM < non-PLE model footprint.
+    """
+    import json
+
+    idx_path = os.path.join(model_dir, "prime_index.json")
+    with open(idx_path) as f:
+        idx_obj = json.load(f)
+    meta: Dict[str, str] = idx_obj.get("metadata", {})
+    weight_map: Dict[str, str] = idx_obj["weight_map"]
+    split_specs: Dict[str, Dict[str, Any]] = idx_obj.get("split_tensors", {})
+
+    target_dev_str = resolve_prime_device(device)
+    target_dev = torch.device(target_dev_str)
+    fp32_pats = _get_fp32_patterns(skeleton_model)
+
+    # 1. Estimate per-layer vs base/non-layer GPU byte sizes from shard headers (fast, zero tensor read)
+    shard_shapes_bytes: Dict[str, int] = {}
+    shards = sorted(set(weight_map.values()))
+    for sh in shards:
+        with safe_open(os.path.join(model_dir, sh), framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                sl = sf.get_slice(k)
+                shape = sl.get_shape()
+                dt_s = str(sl.get_dtype())
+                elem_b = 4 if ("F32" in dt_s or "I32" in dt_s) else (2 if ("BF16" in dt_s or "F16" in dt_s) else 1)
+                nb = elem_b
+                for d in shape:
+                    nb *= int(d)
+                shard_shapes_bytes[k] = nb
+
+    # Accumulate non-CPU-pattern bytes per decoder layer index and global base bytes
+    layer_bytes: Dict[int, int] = {}
+    base_bytes = 0
+    for tk, raw_b in shard_shapes_bytes.items():
+        orig_k = tk.split(".__part_")[0] if ".__part_" in tk else tk
+        if _match_any_pattern(orig_k, cpu_module_patterns):
+            continue
+        li = _layer_idx_from_name(orig_k)
+        if li is None:
+            base_bytes += raw_b
+        else:
+            layer_bytes[li] = layer_bytes.get(li, 0) + raw_b
+
+    # 2. Plan per-layer placement (`gpu` vs `cpu`) within available VRAM
+    n_layers = (max(layer_bytes.keys()) + 1) if layer_bytes else 0
+    layer_device: Dict[int, str] = {}
+    gpu_budget_b: Optional[int] = None
+    if target_dev.type == "cpu":
+        for li in range(n_layers):
+            layer_device[li] = "cpu"
+    else:
+        if target_dev.type == "cuda":
+            free_b, total_b = torch.cuda.mem_get_info(target_dev)
+            headroom_b = int(2.2 * 1e9)
+            gpu_budget_b = int(free_b) - headroom_b
+            if max_gpu_vram_gb is not None:
+                gpu_budget_b = min(gpu_budget_b, int(float(max_gpu_vram_gb) * 1e9))
+        elif max_gpu_vram_gb is not None:
+            gpu_budget_b = int(float(max_gpu_vram_gb) * 1e9)
+
+        used_b = base_bytes
+        for li in range(n_layers):
+            lb = layer_bytes.get(li, 0)
+            if gpu_budget_b is None or (used_b + lb <= gpu_budget_b):
+                layer_device[li] = target_dev_str
+                used_b += lb
+            else:
+                layer_device[li] = "cpu"
+
+    def _dest_for_name(name: str) -> str:
+        if _match_any_pattern(name, cpu_module_patterns):
+            return "cpu"
+        if target_dev.type == "cpu":
+            return "cpu"
+        li = _layer_idx_from_name(name)
+        if li is not None:
+            return layer_device.get(li, target_dev_str)
+        return target_dev_str
+
+    # 3. Open shards lazily and stream tensors directly into target modules/devices
+    _DTYPE_MAP = {
+        "uint8": torch.uint8,
+        "int8": torch.int8,
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+        "int32": torch.int32,
+        "int64": torch.int64,
+    }
+
+    def _read_tensor(k: str) -> torch.Tensor:
+        if k in split_specs:
+            sp = split_specs[k]
+            out = torch.empty(tuple(sp["shape"]), dtype=_DTYPE_MAP[sp["dtype"]], device="cpu")
+            r0 = 0
+            for pk in sp["parts"]:
+                sh_path = os.path.join(model_dir, weight_map[pk])
+                with safe_open(sh_path, framework="pt", device="cpu") as sf:
+                    ch = sf.get_tensor(pk)
+                r1 = r0 + int(ch.shape[0])
+                out[r0:r1].copy_(ch)
+                del ch
+                r0 = r1
+            return out
+        sh_path = os.path.join(model_dir, weight_map[k])
+        with safe_open(sh_path, framework="pt", device="cpu") as sf:
+            return sf.get_tensor(k)
+
+    def _has_key(k: str) -> bool:
+        return (k in weight_map) or (k in split_specs)
+
+    n_2bit, n_4bit = 0, 0
+    for mk, mval in sorted(meta.items()):
+        if not mk.startswith("mod:"):
+            continue
+        mname = mk[4:]
+        op_kind, fmt, tap_s, cols_s, shape_s, conv_s = mval.split(";", 5)
+        try:
+            if isinstance(skeleton_model.get_submodule(mname), nn.Embedding):
+                op_kind = "embedding"
+        except Exception:
+            pass
+        tap_perm = bool(int(tap_s))
+        cols = int(cols_s)
+        orig_shape = tuple(int(x) for x in shape_s.split(","))
+        conv_kw = {}
+        if conv_s:
+            st_s, pa_s, di_s, gr_s = conv_s.split("|")
+            conv_kw = {
+                "stride": _parse_tuple_or_int(st_s),
+                "padding": _parse_tuple_or_int(pa_s),
+                "dilation": _parse_tuple_or_int(di_s),
+                "groups": int(gr_s),
+            }
+        dest = _dest_for_name(mname)
+        qp = _read_tensor(f"{mname}.__q").to(dest)
+        df = _read_tensor(f"{mname}.__d").to(dest)
+        bt = _read_tensor(f"{mname}.__b").to(dest) if _has_key(f"{mname}.__b") else None
+        is_fp32_mod = _is_fp32_protected(mname, fp32_pats)
+        eff_dt = torch.float32 if is_fp32_mod else compute_dtype
+
+        old_mod = get_submod(skeleton_model, mname)
+        live_mod = PrimeLiveModule(
+            op_kind=op_kind,
+            fmt=fmt,
+            orig_shape=orig_shape,
+            cols=cols,
+            tap_perm=tap_perm,
+            q_pack=qp,
+            d_f16=df,
+            bias=bt,
+            compute_dtype=eff_dt,
+            conv_kwargs=conv_kw,
+        ).to(dest)
+        if op_kind == "embedding" and hasattr(old_mod, "embed_norm") and old_mod.embed_norm is not None:
+            live_mod.embed_norm = old_mod.embed_norm
+        set_submod(skeleton_model, mname, live_mod)
+        if fmt in ("q2_0", "p2_0"):
+            n_2bit += 1
+        else:
+            n_4bit += 1
+
+    for mk, mval in sorted(meta.items()):
+        if not mk.startswith("moe:"):
+            continue
+        mname = mk[4:]
+        fmt_spec, ne_s, hd_s, id_s = mval.split(";", 3)
+        fmt, dn_fmt = fmt_spec.split("/", 1) if "/" in fmt_spec else (fmt_spec, fmt_spec)
+        dest = _dest_for_name(mname)
+        old_mod = get_submod(skeleton_model, mname)
+        act_fn = getattr(old_mod, "act_fn", nn.SiLU())
+        live_moe = PrimeLiveMoEExperts(
+            fmt=fmt,
+            num_experts=int(ne_s),
+            hidden_dim=int(hd_s),
+            intermediate_dim=int(id_s),
+            gu_q=_read_tensor(f"{mname}.__gu_q").to(dest),
+            gu_d=_read_tensor(f"{mname}.__gu_d").to(dest),
+            dn_q=_read_tensor(f"{mname}.__dn_q").to(dest),
+            dn_d=_read_tensor(f"{mname}.__dn_d").to(dest),
+            act_fn=act_fn,
+            compute_dtype=compute_dtype,
+            dn_fmt=dn_fmt,
+        ).to(dest)
+        set_submod(skeleton_model, mname, live_moe)
+        if fmt in ("q2_0", "p2_0") or dn_fmt in ("q2_0", "p2_0"):
+            n_2bit += 1
+        else:
+            n_4bit += 1
+
+    q_suffixes = (".__q", ".__d", ".__b", ".__gu_q", ".__gu_d", ".__dn_q", ".__dn_d")
+    all_raw_keys = sorted(set(k.split(".__part_")[0] for k in weight_map.keys()) | set(split_specs.keys()))
+    for k in all_raw_keys:
+        if any(k.endswith(s) for s in q_suffixes):
+            continue
+        dest = _dest_for_name(k)
+        parts = k.split(".")
+        parent = get_submod(skeleton_model, ".".join(parts[:-1])) if len(parts) > 1 else skeleton_model
+        leaf = parts[-1]
+        if hasattr(parent, "_parameters") and leaf in parent._parameters and parent._parameters[leaf] is not None:
+            p_tgt = parent._parameters[leaf]
+            t_src = _read_tensor(k)
+            is_fp32_prot = _is_fp32_protected(k, fp32_pats) or (t_src.dtype == torch.float32)
+            tgt_dt = (
+                (torch.float32 if t_src.dtype in (torch.float16, torch.bfloat16) else t_src.dtype)
+                if is_fp32_prot
+                else (compute_dtype if p_tgt.is_floating_point() else p_tgt.dtype)
+            )
+            parent._parameters[leaf] = nn.Parameter(t_src.to(device=dest, dtype=tgt_dt), requires_grad=False)
+        elif hasattr(parent, "_buffers") and leaf in parent._buffers:
+            b_tgt = parent._buffers[leaf]
+            t_src = _read_tensor(k)
+            is_fp32_prot = _is_fp32_protected(k, fp32_pats) or (t_src.dtype == torch.float32)
+            if is_fp32_prot:
+                tgt_dt = torch.float32 if t_src.dtype in (torch.float16, torch.bfloat16) else t_src.dtype
+            elif b_tgt is not None:
+                tgt_dt = (
+                    t_src.dtype
+                    if (t_src.dtype == torch.float32 and b_tgt.dtype == torch.float32)
+                    else (compute_dtype if b_tgt.is_floating_point() else b_tgt.dtype)
+                )
+            else:
+                tgt_dt = t_src.dtype
+            parent._buffers[leaf] = t_src.to(device=dest, dtype=tgt_dt)
+
+    if hasattr(skeleton_model, "tie_weights"):
+        try:
+            skeleton_model.tie_weights()
+        except Exception:
+            pass
+
+    vault_mods = {m for m in skeleton_model.modules() if isinstance(m, (PrimeLiveModule, PrimeLiveMoEExperts))}
+    moved_ptrs: Dict[Tuple[int, str, bool], nn.Parameter] = {}
+    for sub_path, sub in skeleton_model.named_modules():
+        if sub in vault_mods:
+            continue
+        for pname, p in sub._parameters.items():
+            if p is not None and not p.is_meta:
+                full_n = f"{sub_path}.{pname}" if sub_path else pname
+                dest = _dest_for_name(full_n)
+                is_fp32_prot = _is_fp32_protected(full_n, fp32_pats) or (p.dtype == torch.float32)
+                pkey = (p.data_ptr(), dest, is_fp32_prot)
+                if pkey not in moved_ptrs:
+                    tgt_dt = (
+                        (torch.float32 if p.dtype in (torch.float16, torch.bfloat16) else p.dtype)
+                        if is_fp32_prot
+                        else (compute_dtype if p.is_floating_point() else p.dtype)
+                    )
+                    moved_ptrs[pkey] = nn.Parameter(p.data.to(device=dest, dtype=tgt_dt), requires_grad=p.requires_grad)
+                sub._parameters[pname] = moved_ptrs[pkey]
+        for bname, b in sub._buffers.items():
+            if b is not None and not b.is_meta:
+                full_bn = f"{sub_path}.{bname}" if sub_path else bname
+                dest = _dest_for_name(full_bn)
+                is_fp32_prot = _is_fp32_protected(full_bn, fp32_pats) or (b.dtype == torch.float32)
+                tgt_bdt = (
+                    (torch.float32 if b.dtype in (torch.float16, torch.bfloat16) else b.dtype)
+                    if is_fp32_prot
+                    else (compute_dtype if b.is_floating_point() else b.dtype)
+                )
+                sub._buffers[bname] = b.to(device=dest, dtype=tgt_bdt)
+
+    # Re-initialize any non-persistent RoPE buffers that remained `meta`
+    for mpath, mod in skeleton_model.named_modules():
+        if hasattr(mod, "inv_freq") and isinstance(mod.inv_freq, torch.Tensor) and mod.inv_freq.is_meta:
+            rope_fn = getattr(mod, "compute_default_rope_parameters", None) or getattr(mod, "compute_axial_rope_parameters", None)
+            if rope_fn is not None:
+                inv_freq, scaling = rope_fn(mod.config)
+                dest = _dest_for_name(f"{mpath}.inv_freq" if mpath else "inv_freq")
+                mod.register_buffer("inv_freq", inv_freq.to(dest), persistent=False)
+                if hasattr(mod, "original_inv_freq"):
+                    mod.register_buffer("original_inv_freq", inv_freq.clone().to(dest), persistent=False)
+                if hasattr(mod, "attention_scaling"):
+                    mod.attention_scaling = scaling
+
+    # 4. Install lightweight device-alignment hooks whenever layers span GPU & CPU (hybrid P4 on 16 GB)
+    gpu_layers = sum(1 for d in layer_device.values() if d != "cpu")
+    cpu_layers = sum(1 for d in layer_device.values() if d == "cpu")
+    hook_handles = []
+    if install_hybrid_hooks and gpu_layers > 0 and cpu_layers > 0:
+        lm_root = skeleton_model.model.language_model if hasattr(skeleton_model, "model") and hasattr(skeleton_model.model, "language_model") else getattr(skeleton_model, "model", skeleton_model)
+        if hasattr(lm_root, "layers"):
+            for li, lmod in enumerate(lm_root.layers):
+                ldev = torch.device(layer_device.get(li, target_dev_str))
+
+                def _make_pre(d: torch.device):
+                    def _pre(mod, args, kwargs):
+                        new_args = tuple(_move_tree_to_device(a, d) for a in args)
+                        new_kw = {}
+                        for kw_k, kw_v in kwargs.items():
+                            new_kw[kw_k] = kw_v if kw_k in ("cache", "past_key_values") else _move_tree_to_device(kw_v, d)
+                        return new_args, new_kw
+
+                    return _pre
+
+                hook_handles.append(lmod.register_forward_pre_hook(_make_pre(ldev), with_kwargs=True))
+        for attr in ("hyper_connection_mixer", "norm"):
+            if hasattr(lm_root, attr):
+                m_obj = getattr(lm_root, attr)
+                m_dev = next((b.device for b in m_obj.buffers()), next((p.device for p in m_obj.parameters()), target_dev))
+
+                def _make_single_pre(d: torch.device):
+                    def _pre(mod, args):
+                        return tuple(_move_tree_to_device(a, d) for a in args)
+
+                    return _pre
+
+                hook_handles.append(m_obj.register_forward_pre_hook(_make_single_pre(m_dev)))
+        if hasattr(skeleton_model, "lm_head"):
+            head_obj = skeleton_model.lm_head
+            head_dev = next((b.device for b in head_obj.buffers()), next((p.device for p in head_obj.parameters()), target_dev))
+            hook_handles.append(
+                head_obj.register_forward_pre_hook(lambda m, args, d=head_dev: tuple(_move_tree_to_device(a, d) for a in args))
+            )
+
+    skeleton_model._prime_hybrid_hooks = hook_handles  # type: ignore[attr-defined]
+    skeleton_model.eval()
+
+    gpu_bytes = 0
+    cpu_bytes = 0
+    for t in list(skeleton_model.buffers()) + list(skeleton_model.parameters()):
+        if t.is_meta:
+            continue
+        nb = _tensor_nbytes(t)
+        if t.device.type == "cpu":
+            cpu_bytes += nb
+        else:
+            gpu_bytes += nb
+
+    return {
+        "device": target_dev_str,
+        "modules_2bit": n_2bit,
+        "modules_4bit": n_4bit,
+        "gpu_layers": gpu_layers,
+        "cpu_layers": cpu_layers,
+        "resident_gpu_mb": round(gpu_bytes / 1e6, 2),
+        "resident_cpu_mb": round(cpu_bytes / 1e6, 2),
+        "disk_gb": round(sum(idx_obj.get("shard_sizes_bytes", {}).values()) / 1e9, 3),
     }

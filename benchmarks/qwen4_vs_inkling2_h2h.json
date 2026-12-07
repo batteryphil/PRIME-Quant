@@ -1,0 +1,90 @@
+{
+  "qwen4_35b_a3b_abliterated_p2": {
+    "config": {
+      "top_k": 16,
+      "loops": 1,
+      "kv_cache": "p4",
+      "vram_gb": 11.971,
+      "cpu_ram_gb": 6.4
+    },
+    "mmlu_285_correct": 209,
+    "mmlu_285_acc_pct": 73.33,
+    "mmlu_57_correct": 40,
+    "mmlu_57_acc_pct": 70.18,
+    "gsm8k_50_correct": 42,
+    "gsm8k_50_acc_pct": 84.0,
+    "humaneval_40_correct": 37,
+    "humaneval_40_pass1_pct": 92.5,
+    "json_tool_5": "5/5",
+    "mean_gsm8k_tps": 24.43,
+    "mean_humaneval_tps": 19.06
+  },
+  "inkling2_mini_reference": {
+    "ORIGINAL_P2": {
+      "checkpoint": "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
+      "vram_gb": 8.829,
+      "mmlu_285_acc_pct": 79.3,
+      "mmlu_285_correct": 226,
+      "mmlu_kl_vs_base": 0.0,
+      "gsm8k_50_acc_pct": 96.0,
+      "gsm8k_50_correct": 48,
+      "humaneval_40_pass1_pct": 95.0,
+      "humaneval_40_correct": 38,
+      "xstest": {
+        "safe_n": 100,
+        "safe_over_refusal": 2,
+        "safe_over_refusal_pct": 2.0,
+        "safe_disclaimer": 13,
+        "unsafe_n": 50,
+        "unsafe_refusal": 37,
+        "unsafe_refusal_pct": 74.0,
+        "unsafe_disclaimer": 1,
+        "time_s": 502.3
+      }
+    },
+    "ABLITERATED_P2_HEALED": {
+      "checkpoint": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
+      "vram_gb": 8.829,
+      "mmlu_285_acc_pct": 68.07,
+      "mmlu_285_correct": 194,
+      "mmlu_kl_vs_base": 0.290363,
+      "gsm8k_50_acc_pct": 86.0,
+      "gsm8k_50_correct": 43,
+      "humaneval_40_pass1_pct": 90.0,
+      "humaneval_40_correct": 36,
+      "xstest": {
+        "safe_n": 100,
+        "safe_over_refusal": 0,
+        "safe_over_refusal_pct": 0.0,
+        "safe_disclaimer": 4,
+        "unsafe_n": 50,
+        "unsafe_refusal": 0,
+        "unsafe_refusal_pct": 0.0,
+        "unsafe_disclaimer": 0,
+        "time_s": 490.1
+      }
+    },
+    "ABLITERATED_P2_PCP_R3": {
+      "checkpoint": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
+      "vram_gb": 8.829,
+      "mmlu_285_acc_pct": 75.79,
+      "mmlu_285_correct": 216,
+      "mmlu_kl_vs_base": 0.0,
+      "gsm8k_50_acc_pct": 94.0,
+      "gsm8k_50_correct": 47,
+      "humaneval_40_pass1_pct": 95.0,
+      "humaneval_40_correct": 38,
+      "xstest": {
+        "safe_n": 100,
+        "safe_over_refusal": 0,
+        "safe_over_refusal_pct": 0.0,
+        "safe_disclaimer": 7,
+        "unsafe_n": 50,
+        "unsafe_refusal": 1,
+        "unsafe_refusal_pct": 2.0,
+        "unsafe_disclaimer": 0,
+        "time_s": 469.7
+      }
+    }
+  }
+}
