@@ -1,0 +1,7 @@
+torch>=2.5.0
+transformers>=4.48.0
+safetensors>=0.4.5
+huggingface-hub>=0.24.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+triton>=3.0.0; platform_system == "Linux"

@@ -273,3 +273,14 @@ TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python pipelines/bench_flux_schnell_pr
     --model-path /path/to/FLUX.1-schnell \
     --ckpt-dir ./checkpoints_flux_schnell_p4
 ```
+
+### 7. Quantize & Run `Nanbeige4.3-3B-PRIME-VAULT` (`2.35 GB` `P4_G32`, `62.5–115.3 tok/s` RDNA4 HIP Graph + `T=5` Spec + `32K` VAULT)
+```bash
+# Run standalone CLI / OpenAI server (auto-downloads from batteryphil/Nanbeige4.3-3B-PRIME-VAULT)
+# Full-step RDNA4 HIP Graph + lossless T=5 prompt-lookup speculative verify ON by default:
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python portable_nanbeige43/run_nanbeige_prime.py -p "What is 17 * 23? Answer briefly."
+
+# Enable bundled 2.17M FastKAN inter-loop bridge (19/20 GSM8K) or VAULT 32K O(1) KV (~3.14 GB peak VRAM):
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python portable_nanbeige43/run_nanbeige_prime.py --kan-mode on --think -p "Solve..."
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python portable_nanbeige43/run_nanbeige_prime.py --vault-budget 2048 --serve --port 8080
+```
