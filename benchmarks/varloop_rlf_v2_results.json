@@ -1,0 +1,105 @@
+{
+  "model": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+  "gate_path": "/data/prime_quant_models/inkling2_varloop_rlf_v2.pt",
+  "thresholds": {
+    "tau_p2": 0.92,
+    "halt_threshold": 0.2595
+  },
+  "wt_metrics": {
+    "ppl_p2": 9.335238456726074,
+    "ppl_p3": 7.560694694519043,
+    "ppl_p4": 7.395153999328613,
+    "p2_halt_low_ent": 0.37745848298072815,
+    "p2_halt_high_ent": 0.09099211543798447,
+    "p3_halt_low_ent": 0.4692203998565674,
+    "p3_halt_high_ent": 0.04975149780511856,
+    "suggested_tau_p2": 0.8275,
+    "suggested_halt_threshold": 0.2595
+  },
+  "runs": {
+    "p3_base": {
+      "mode": "p3_base",
+      "code_trace": "12/20",
+      "gsm8k": "10/10",
+      "total": "22/30",
+      "total_acc": 0.7333,
+      "wikitext2_ppl": 7.560694694519043,
+      "mean_loops": 3.0,
+      "exit_hist": {
+        "2": 0,
+        "3": 12268,
+        "4": 0
+      },
+      "exit_pct": {
+        "2": 0.0,
+        "3": 1.0,
+        "4": 0.0
+      },
+      "avg_tok_s": 87.09,
+      "elapsed_min": 3.03
+    },
+    "p2_exit": {
+      "mode": "p2_exit",
+      "code_trace": "1/20",
+      "gsm8k": "4/10",
+      "total": "5/30",
+      "total_acc": 0.1667,
+      "wikitext2_ppl": 9.335238456726074,
+      "mean_loops": 2.0,
+      "exit_hist": {
+        "2": 12987,
+        "3": 0,
+        "4": 0
+      },
+      "exit_pct": {
+        "2": 1.0,
+        "3": 0.0,
+        "4": 0.0
+      },
+      "avg_tok_s": 117.6,
+      "elapsed_min": 2.37
+    },
+    "p4_grpo": {
+      "mode": "p4_grpo",
+      "code_trace": "13/20",
+      "gsm8k": "10/10",
+      "total": "23/30",
+      "total_acc": 0.7667,
+      "wikitext2_ppl": 7.395153999328613,
+      "mean_loops": 4.0,
+      "exit_hist": {
+        "2": 0,
+        "3": 0,
+        "4": 12437
+      },
+      "exit_pct": {
+        "2": 0.0,
+        "3": 0.0,
+        "4": 1.0
+      },
+      "avg_tok_s": 68.2,
+      "elapsed_min": 3.85
+    },
+    "rlf_adaptive_234": {
+      "mode": "rlf_adaptive_234",
+      "code_trace": "14/20",
+      "gsm8k": "8/10",
+      "total": "22/30",
+      "total_acc": 0.7333,
+      "wikitext2_ppl": 7.395153999328613,
+      "mean_loops": 2.713,
+      "exit_hist": {
+        "2": 4698,
+        "3": 6646,
+        "4": 1125
+      },
+      "exit_pct": {
+        "2": 0.3768,
+        "3": 0.533,
+        "4": 0.0902
+      },
+      "avg_tok_s": 25.44,
+      "elapsed_min": 8.93
+    }
+  }
+}

@@ -164,6 +164,59 @@ def _dequantize_kv_int8(q: torch.Tensor, s16: torch.Tensor, dtype: torch.dtype) 
     return (q.float() * s16.float().unsqueeze(-1)).to(dtype)
 
 
+_FP4_E2M1_TABLE_VALUES = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+_FP4_E2M1_LUT_CACHE: Dict[torch.device, torch.Tensor] = {}
+
+
+def _get_fp4_lut(device: torch.device) -> torch.Tensor:
+    t = _FP4_E2M1_LUT_CACHE.get(device)
+    if t is None:
+        t = torch.tensor(_FP4_E2M1_TABLE_VALUES, device=device, dtype=torch.float32)
+        _FP4_E2M1_LUT_CACHE[device] = t
+    return t
+
+
+def _quantize_kv_fp4(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Symmetric E2M1 FP4 KV quantization with group size G=16 along head_dim=128 (8 groups/head).
+    Storage: `packed uint8 [..., 64]` + `scales fp16 [..., 8]` -> 5.0 b/e (1.625x < INT8, 3.20x < BF16).
+    """
+    *lead, D = x.shape
+    assert D % 16 == 0
+    G = D // 16
+    xg = x.float().reshape(*lead, G, 16)
+    s16 = (xg.abs().amax(dim=-1) / 6.0).clamp(min=1e-8).to(torch.float16)
+    xn = xg / s16.float().unsqueeze(-1)
+    ax = xn.abs()
+    mag = (
+        (ax >= 0.25).to(torch.uint8)
+        + (ax >= 0.75).to(torch.uint8)
+        + (ax >= 1.25).to(torch.uint8)
+        + (ax >= 1.75).to(torch.uint8)
+        + (ax >= 2.50).to(torch.uint8)
+        + (ax >= 3.50).to(torch.uint8)
+        + (ax >= 5.00).to(torch.uint8)
+    )
+    sign = (xn < 0.0).to(torch.uint8) << 3
+    q4 = (mag | sign).reshape(*lead, D // 2, 2)
+    packed = q4[..., 0] | (q4[..., 1] << 4)
+    return packed.contiguous(), s16.contiguous()
+
+
+def _dequantize_kv_fp4(q_pack: torch.Tensor, s16: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Dequantizes packed E2M1 FP4 (`uint8 [..., 64]`, `scales fp16 [..., 8]`) back to `dtype [..., 128]`."""
+    lut = _get_fp4_lut(q_pack.device)
+    *lead, half_d = q_pack.shape
+    lo = (q_pack & 0x0F).to(torch.long)
+    hi = ((q_pack >> 4) & 0x0F).to(torch.long)
+    vals = torch.stack([lut[lo], lut[hi]], dim=-1).reshape(*lead, int(s16.shape[-1]), 16)
+    out = (vals * s16.float().unsqueeze(-1)).reshape(*lead, half_d * 2)
+    return out.to(dtype)
+
+
 @dataclass
 class _VaultSegment:
     seg_id: int
@@ -195,14 +248,26 @@ class _VaultCacheLayer:
         self.cli = cli
         self.is_sliding = is_sliding
         self.max_len = max_len
-        self.kv_int8 = (kv_quant == "int8")
-        kv_dt = torch.int8 if self.kv_int8 else dtype
-        self.keys = torch.zeros((1, num_kv_heads, max_len, head_dim), device=device, dtype=kv_dt)
-        self.values = torch.zeros((1, num_kv_heads, max_len, head_dim), device=device, dtype=kv_dt)
-        if self.kv_int8:
-            self.k_scales: Optional[torch.Tensor] = torch.zeros((1, num_kv_heads, max_len), device=device, dtype=torch.float16)
-            self.v_scales: Optional[torch.Tensor] = torch.zeros((1, num_kv_heads, max_len), device=device, dtype=torch.float16)
+        self.kv_quant = str(kv_quant).lower()
+        self.kv_int8 = (self.kv_quant == "int8")
+        self.kv_fp4 = (self.kv_quant == "fp4")
+        if self.kv_fp4:
+            self.keys = torch.zeros((1, num_kv_heads, max_len, head_dim // 2), device=device, dtype=torch.uint8)
+            self.values = torch.zeros((1, num_kv_heads, max_len, head_dim // 2), device=device, dtype=torch.uint8)
+            self.k_scales: Optional[torch.Tensor] = torch.zeros(
+                (1, num_kv_heads, max_len, head_dim // 16), device=device, dtype=torch.float16
+            )
+            self.v_scales: Optional[torch.Tensor] = torch.zeros(
+                (1, num_kv_heads, max_len, head_dim // 16), device=device, dtype=torch.float16
+            )
+        elif self.kv_int8:
+            self.keys = torch.zeros((1, num_kv_heads, max_len, head_dim), device=device, dtype=torch.int8)
+            self.values = torch.zeros((1, num_kv_heads, max_len, head_dim), device=device, dtype=torch.int8)
+            self.k_scales = torch.zeros((1, num_kv_heads, max_len), device=device, dtype=torch.float16)
+            self.v_scales = torch.zeros((1, num_kv_heads, max_len), device=device, dtype=torch.float16)
         else:
+            self.keys = torch.zeros((1, num_kv_heads, max_len, head_dim), device=device, dtype=dtype)
+            self.values = torch.zeros((1, num_kv_heads, max_len, head_dim), device=device, dtype=dtype)
             self.k_scales = None
             self.v_scales = None
         self.conv_states: Dict[int, torch.Tensor] = {}
@@ -256,6 +321,7 @@ class VaultInklingCache:
         seg_max: int = 48,
         vault_recall: bool = True,
         kv_quant: str = "bf16",
+        csa_topk_tiles: int = 0,
         device: str | torch.device = "cuda",
         dtype: torch.dtype = torch.bfloat16,
     ):
@@ -264,8 +330,11 @@ class VaultInklingCache:
         self.device = torch.device(device)
         self.dtype = dtype
         self.kv_quant = str(kv_quant).lower()
-        assert self.kv_quant in ("bf16", "int8"), f"Unsupported kv_quant={kv_quant!r} (use 'bf16' or 'int8')"
+        assert self.kv_quant in ("bf16", "int8", "fp4"), f"Unsupported kv_quant={kv_quant!r} (use 'bf16', 'int8', or 'fp4')"
         self.kv_int8 = (self.kv_quant == "int8")
+        self.kv_fp4 = (self.kv_quant == "fp4")
+        self.kv_has_scales = self.kv_int8 or self.kv_fp4
+        self.csa_topk_tiles = int(csa_topk_tiles)
         self.sliding_window = int(sliding_window)
         self.pin_prefix = int(pin_prefix)
         self.recent_keep = int(recent_keep)
@@ -296,12 +365,21 @@ class VaultInklingCache:
                 )
             )
 
-        # Shared GPU metadata for the 8 global VAULT layers (tiny: < 50 KB)
+        # Shared GPU metadata for the 8 global VAULT layers (tiny: < 80 KB)
         self.slot_pos_gpu = torch.full((self.max_global_slots,), -1_000_000, device=self.device, dtype=torch.int32)
         self.vault_bias_gpu = torch.zeros((self.max_global_slots,), device=self.device, dtype=torch.float32)
         self.n_valid_gpu = torch.zeros((1,), device=self.device, dtype=torch.int32)
         self.write_slot_gpu = torch.zeros((1,), device=self.device, dtype=torch.int32)
         self.has_vault_bias: bool = False
+
+        # CSA2 cross-layer top-K tile index reuse metadata (BLOCK_N=64 tiles)
+        self._csa_anchors = set(self.global_layer_indices[0::2])
+        self._csa_followers = set(self.global_layer_indices[1::2])
+        raw_tiles = max(1, (self.max_global_slots + 63) // 64)
+        self._max_csa_tiles = 1 << (raw_tiles - 1).bit_length()
+        self.csa_tile_max_gpu = torch.full((self._max_csa_tiles,), -0x7F000000, device=self.device, dtype=torch.int32)
+        self.csa_active_tiles_gpu = torch.arange(self._max_csa_tiles, device=self.device, dtype=torch.int32)
+        self.csa_n_active_gpu = torch.zeros((1,), device=self.device, dtype=torch.int32)
 
         # Host-side bookkeeping
         self.seen_tokens: int = 0
@@ -334,6 +412,8 @@ class VaultInklingCache:
         tot = (
             self.slot_pos_gpu.numel() * self.slot_pos_gpu.element_size()
             + self.vault_bias_gpu.numel() * self.vault_bias_gpu.element_size()
+            + self.csa_tile_max_gpu.numel() * self.csa_tile_max_gpu.element_size()
+            + self.csa_active_tiles_gpu.numel() * self.csa_active_tiles_gpu.element_size()
         )
         for lyr in self.layers:
             tot += lyr.keys.numel() * lyr.keys.element_size()
@@ -345,6 +425,12 @@ class VaultInklingCache:
             for cs in lyr.conv_states.values():
                 tot += cs.numel() * cs.element_size()
         return tot / 1e6
+
+    def is_csa_anchor(self, cli: int) -> bool:
+        return self.csa_topk_tiles > 0 and cli in self._csa_anchors
+
+    def is_csa_follower(self, cli: int) -> bool:
+        return self.csa_topk_tiles > 0 and cli in self._csa_followers
 
     def cpu_archive_mb(self) -> float:
         tot = 0
@@ -424,7 +510,12 @@ class VaultInklingCache:
             prev_slots = prev_pos & (W - 1)
             k_prev = lyr.keys.index_select(2, prev_slots)
             v_prev = lyr.values.index_select(2, prev_slots)
-            if self.kv_int8:
+            if self.kv_fp4:
+                ks_prev = lyr.k_scales.index_select(2, prev_slots)
+                vs_prev = lyr.v_scales.index_select(2, prev_slots)
+                k_prev = _dequantize_kv_fp4(k_prev, ks_prev, k_new.dtype)
+                v_prev = _dequantize_kv_fp4(v_prev, vs_prev, v_new.dtype)
+            elif self.kv_int8:
                 ks_prev = lyr.k_scales.index_select(2, prev_slots)
                 vs_prev = lyr.v_scales.index_select(2, prev_slots)
                 k_prev = _dequantize_kv_int8(k_prev, ks_prev, k_new.dtype)
@@ -443,7 +534,14 @@ class VaultInklingCache:
         w_slots = (torch.arange(tail_start, start + Q, device=self.device, dtype=torch.long)) & (W - 1)
         k_tail = k_new[:, :, Q - keep_q :, :]
         v_tail = v_new[:, :, Q - keep_q :, :]
-        if self.kv_int8:
+        if self.kv_fp4:
+            kq, ks = _quantize_kv_fp4(k_tail)
+            vq, vs = _quantize_kv_fp4(v_tail)
+            lyr.keys[:, :, w_slots, :] = kq
+            lyr.values[:, :, w_slots, :] = vq
+            lyr.k_scales[:, :, w_slots] = ks
+            lyr.v_scales[:, :, w_slots] = vs
+        elif self.kv_int8:
             kq, ks = _quantize_kv_int8(k_tail)
             vq, vs = _quantize_kv_int8(v_tail)
             lyr.keys[:, :, w_slots, :] = kq
@@ -459,12 +557,16 @@ class VaultInklingCache:
         self, cli: int, k_new: torch.Tensor, v_new: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Returns `[existing GPU VAULT bank :n_valid, k_new]` and stashes `k_new, v_new` (BF16 or INT8) for post-chunk commit.
+        Returns `[existing GPU VAULT bank :n_valid, k_new]` and stashes `k_new, v_new` (BF16/INT8/FP4) for post-chunk commit.
         """
         lyr = self.layers[cli]
         Q = int(k_new.shape[2])
         start = self._chunk_start_pos
-        if self.kv_int8:
+        if self.kv_fp4:
+            kq, ks = _quantize_kv_fp4(k_new.detach())
+            vq, vs = _quantize_kv_fp4(v_new.detach())
+            self._pending_global_kv[cli] = (kq, vq, ks, vs)
+        elif self.kv_int8:
             kq, ks = _quantize_kv_int8(k_new.detach())
             vq, vs = _quantize_kv_int8(v_new.detach())
             self._pending_global_kv[cli] = (kq, vq, ks, vs)
@@ -474,7 +576,10 @@ class VaultInklingCache:
         new_pos = torch.arange(start, start + Q, device=self.device, dtype=torch.long)
         nv = self.n_valid_global
         if nv > 0:
-            if self.kv_int8:
+            if self.kv_fp4:
+                k_bank = _dequantize_kv_fp4(lyr.keys[:, :, :nv, :], lyr.k_scales[:, :, :nv], k_new.dtype)
+                v_bank = _dequantize_kv_fp4(lyr.values[:, :, :nv, :], lyr.v_scales[:, :, :nv], v_new.dtype)
+            elif self.kv_int8:
                 k_bank = _dequantize_kv_int8(lyr.keys[:, :, :nv, :], lyr.k_scales[:, :, :nv], k_new.dtype)
                 v_bank = _dequantize_kv_int8(lyr.values[:, :, :nv, :], lyr.v_scales[:, :, :nv], v_new.dtype)
             else:
@@ -676,7 +781,7 @@ class VaultInklingCache:
                 lyr = self.layers[cli]
                 lyr.keys[:, :, nv : nv + Q, :] = kn
                 lyr.values[:, :, nv : nv + Q, :] = vn
-                if self.kv_int8:
+                if self.kv_has_scales:
                     lyr.k_scales[:, :, nv : nv + Q] = ksn
                     lyr.v_scales[:, :, nv : nv + Q] = vsn
             new_p = torch.arange(start, end, device=self.device, dtype=torch.int32)
@@ -778,18 +883,18 @@ class VaultInklingCache:
                         pk_c, pv_c, pks_c, pvs_c = self._pending_global_kv[cli]
                         src_k = torch.cat([lyr.keys[:, :, :nv, :], pk_c], dim=2)
                         src_v = torch.cat([lyr.values[:, :, :nv, :], pv_c], dim=2)
-                        if self.kv_int8:
+                        if self.kv_has_scales:
                             src_ks = torch.cat([lyr.k_scales[:, :, :nv], pks_c], dim=2)
                             src_vs = torch.cat([lyr.v_scales[:, :, :nv], pvs_c], dim=2)
                     else:
                         src_k = lyr.keys[:, :, :nv, :]
                         src_v = lyr.values[:, :, :nv, :]
-                        if self.kv_int8:
+                        if self.kv_has_scales:
                             src_ks = lyr.k_scales[:, :, :nv]
                             src_vs = lyr.v_scales[:, :, :nv]
                     z2_k = src_k.index_select(2, z2_idx_t)
                     z2_v = src_v.index_select(2, z2_idx_t)
-                    if self.kv_int8:
+                    if self.kv_has_scales:
                         z2_ks = src_ks.index_select(2, z2_idx_t)
                         z2_vs = src_vs.index_select(2, z2_idx_t)
                 cur = 0
@@ -797,14 +902,14 @@ class VaultInklingCache:
                     pk, pv, pks, pvs = self._pinned_kv[cli]
                     lyr.keys[:, :, cur : cur + self._pinned_len, :] = pk
                     lyr.values[:, :, cur : cur + self._pinned_len, :] = pv
-                    if self.kv_int8:
+                    if self.kv_has_scales:
                         lyr.k_scales[:, :, cur : cur + self._pinned_len] = pks
                         lyr.v_scales[:, :, cur : cur + self._pinned_len] = pvs
                     cur += self._pinned_len
                 if z2_idx_t is not None:
                     lyr.keys[:, :, cur : cur + z2_len, :] = z2_k
                     lyr.values[:, :, cur : cur + z2_len, :] = z2_v
-                    if self.kv_int8:
+                    if self.kv_has_scales:
                         lyr.k_scales[:, :, cur : cur + z2_len] = z2_ks
                         lyr.v_scales[:, :, cur : cur + z2_len] = z2_vs
                     cur += z2_len
@@ -812,7 +917,7 @@ class VaultInklingCache:
                     rk, rv, rks, rvs = self._recent_kv[cli]
                     lyr.keys[:, :, cur : cur + recent_len, :] = rk[:, :, -recent_len:, :]
                     lyr.values[:, :, cur : cur + recent_len, :] = rv[:, :, -recent_len:, :]
-                    if self.kv_int8:
+                    if self.kv_has_scales:
                         lyr.k_scales[:, :, cur : cur + recent_len] = rks[:, :, -recent_len:]
                         lyr.v_scales[:, :, cur : cur + recent_len] = rvs[:, :, -recent_len:]
                     cur += recent_len
@@ -855,7 +960,7 @@ class VaultInklingCache:
                     pk, pv, pks, pvs = self._pinned_kv[cli]
                     lyr.keys[:, :, cur : cur + self._pinned_len, :] = pk
                     lyr.values[:, :, cur : cur + self._pinned_len, :] = pv
-                    if self.kv_int8:
+                    if self.kv_has_scales:
                         lyr.k_scales[:, :, cur : cur + self._pinned_len] = pks
                         lyr.v_scales[:, :, cur : cur + self._pinned_len] = pvs
                     cur += self._pinned_len
@@ -865,7 +970,7 @@ class VaultInklingCache:
                     z2_len = int(z2_k_cpu.shape[1])
                     lyr.keys[0, :, cur : cur + z2_len, :] = z2_k_cpu.to(self.device, non_blocking=True)
                     lyr.values[0, :, cur : cur + z2_len, :] = z2_v_cpu.to(self.device, non_blocking=True)
-                    if self.kv_int8:
+                    if self.kv_has_scales:
                         z2_ks_cpu = torch.cat([s.cpu_kv[cli][2] for s in chosen], dim=1)
                         z2_vs_cpu = torch.cat([s.cpu_kv[cli][3] for s in chosen], dim=1)
                         lyr.k_scales[0, :, cur : cur + z2_len] = z2_ks_cpu.to(self.device, non_blocking=True)
@@ -875,7 +980,7 @@ class VaultInklingCache:
                     rk, rv, rks, rvs = self._recent_kv[cli]
                     lyr.keys[:, :, cur : cur + recent_len, :] = rk[:, :, -recent_len:, :]
                     lyr.values[:, :, cur : cur + recent_len, :] = rv[:, :, -recent_len:, :]
-                    if self.kv_int8:
+                    if self.kv_has_scales:
                         lyr.k_scales[:, :, cur : cur + recent_len] = rks[:, :, -recent_len:]
                         lyr.v_scales[:, :, cur : cur + recent_len] = rvs[:, :, -recent_len:]
                     cur += recent_len
@@ -1002,7 +1107,7 @@ class VaultInklingCache:
             lyr = self.layers[cli]
             lyr.keys[:, :, nv : nv + q_len, :] = kn
             lyr.values[:, :, nv : nv + q_len, :] = vn
-            if self.kv_int8:
+            if self.kv_has_scales:
                 lyr.k_scales[:, :, nv : nv + q_len] = ksn
                 lyr.v_scales[:, :, nv : nv + q_len] = vsn
         self.slot_pos_gpu[nv : nv + q_len] = torch.arange(start, end, device=self.device, dtype=torch.int32)

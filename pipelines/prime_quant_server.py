@@ -38,28 +38,77 @@ DEFAULT_PORT = int(os.environ.get("PRIME_QUANT_PORT", "8088"))
 DEFAULT_SRC_MODEL = os.environ.get("PRIME_QUANT_SRC_MODEL", "/data/prime_quant_models/Inkling-2-Mini")
 DEFAULT_CHECKPOINT = os.environ.get(
     "PRIME_QUANT_CHECKPOINT",
-    "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors",
+    "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+)
+P2_V4_CHECKPOINT = "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors"
+NANBEIGE43_DIR = os.environ.get(
+    "PRIME_QUANT_NANBEIGE_DIR",
+    "/data/prime_quant_models/nanbeige43_3b/hf_release_staging",
+)
+NANBEIGE43_CHECKPOINT = os.environ.get(
+    "PRIME_QUANT_NANBEIGE_CKPT",
+    "/data/prime_quant_models/nanbeige43_3b/nanbeige43_3b_p4_gptq.safetensors",
 )
 CHECKPOINT_ALIASES: Dict[str, str] = {
     "prime-quant/inkling-2-mini": DEFAULT_CHECKPOINT,
     "prime-quant/inkling-2-mini-rag": DEFAULT_CHECKPOINT,
+    "prime-quant/inkling-2-mini-smart": DEFAULT_CHECKPOINT,
+    "prime-quant/inkling-2-mini-smart-rag": DEFAULT_CHECKPOINT,
+    "prime-quant/inkling-2-mini-tir": DEFAULT_CHECKPOINT,
+    "prime-quant/inkling-2-mini-tir-rag": DEFAULT_CHECKPOINT,
     "inkling-2-mini": DEFAULT_CHECKPOINT,
     "inkling-2-mini-rag": DEFAULT_CHECKPOINT,
-    "inkling-2-mini-v2-maxcomp": "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors",
-    "inkling-2-mini-p2-v4": "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors",
-    "p2_v4": "/data/prime_quant_models/inkling2_mini_p2_v4_maxcomp.safetensors",
+    "inkling-2-mini-smart": DEFAULT_CHECKPOINT,
+    "inkling-2-mini-smart-rag": DEFAULT_CHECKPOINT,
+    "inkling-2-mini-tir": DEFAULT_CHECKPOINT,
+    "inkling-2-mini-tir-rag": DEFAULT_CHECKPOINT,
+    "inkling-2-mini-v2-maxcomp": P2_V4_CHECKPOINT,
+    "inkling-2-mini-p2-v4": P2_V4_CHECKPOINT,
+    "inkling-2-mini-p2-v4-rag": P2_V4_CHECKPOINT,
+    "p2_v4": P2_V4_CHECKPOINT,
     "inkling-2-mini-v1-maxcomp": "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
     "inkling-2-mini-maxcomp": "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
     "maxcomp": "/data/prime_quant_models/inkling2_mini_p2_maxcomp.safetensors",
     "inkling-2-mini-looptop8": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
     "inkling-2-mini-looptop8-rag": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
     "looptop8": "/data/prime_quant_models/inkling2_mini_p2_looptop8.safetensors",
+    "prime-quant/inkling-2-mini-3bit": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+    "prime-quant/inkling-2-mini-3bit-rag": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+    "inkling-2-mini-3bit": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+    "inkling-2-mini-3bit-rag": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+    "inkling-2-mini-p3": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+    "inkling-2-mini-p3-rag": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+    "p3": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+    "loop12": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
     "prime-quant/inkling-2-mini-abliterated": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
     "prime-quant/inkling-2-mini-abliterated-rag": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
     "inkling-2-mini-abliterated": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
     "inkling-2-mini-abliterated-rag": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
     "abliterated": "/data/prime_quant_models/inkling2_mini_p2_maxcomp_abliterated.safetensors",
+    "prime-quant/nanbeige-3b": NANBEIGE43_CHECKPOINT,
+    "prime-quant/nanbeige-3b-rag": NANBEIGE43_CHECKPOINT,
+    "nanbeige-3b": NANBEIGE43_CHECKPOINT,
+    "nanbeige-3b-rag": NANBEIGE43_CHECKPOINT,
+    "fast-3b": NANBEIGE43_CHECKPOINT,
 }
+DEFAULT_MODEL_ALIASES = frozenset(
+    {
+        "",
+        "default",
+        "prime-quant/inkling-2-mini",
+        "prime-quant/inkling-2-mini-rag",
+        "prime-quant/inkling-2-mini-smart",
+        "prime-quant/inkling-2-mini-smart-rag",
+        "prime-quant/inkling-2-mini-tir",
+        "prime-quant/inkling-2-mini-tir-rag",
+        "inkling-2-mini",
+        "inkling-2-mini-rag",
+        "inkling-2-mini-smart",
+        "inkling-2-mini-smart-rag",
+        "inkling-2-mini-tir",
+        "inkling-2-mini-tir-rag",
+    }
+)
 DEFAULT_IDLE_UNLOAD_SEC = int(os.environ.get("PRIME_QUANT_IDLE_UNLOAD_SEC", "300"))
 DEFAULT_EXTERNAL_VRAM_GUARD_MB = int(os.environ.get("PRIME_QUANT_EXTERNAL_VRAM_GUARD_MB", "2560"))
 WORKER_LOG_PATH = os.environ.get("PRIME_QUANT_WORKER_LOG", "/tmp/prime_quant_worker.log")
@@ -304,6 +353,72 @@ def read_amdgpu_vram_mb() -> Dict[str, Optional[float]]:
     }
 
 
+def detect_checkpoint_arch(checkpoint: str) -> str:
+    return "nanbeige43" if "nanbeige" in os.path.basename(checkpoint).lower() else "inkling2"
+
+
+def is_default_inkling_model(model: Optional[str]) -> bool:
+    return (model or "").strip() in DEFAULT_MODEL_ALIASES
+
+
+def is_smart_inkling_model(model: Optional[str]) -> bool:
+    m = (model or "").strip().lower()
+    return m.endswith("-smart") or m.endswith("-smart-rag") or m.endswith("-tir") or m.endswith("-tir-rag")
+
+
+def required_free_vram_mb(checkpoint: str) -> float:
+    if detect_checkpoint_arch(checkpoint) == "nanbeige43":
+        return 4300.0
+    try:
+        sz_mb = os.path.getsize(checkpoint) / 1e6
+    except OSError:
+        sz_mb = 9000.0
+    return round(max(10700.0, sz_mb + 1800.0), 1)
+
+
+def select_checkpoint_for_vram(
+    requested_ckpt: str,
+    vram_used: Optional[float],
+    vram_total: Optional[float],
+    *,
+    external_guard_mb: int = DEFAULT_EXTERNAL_VRAM_GUARD_MB,
+    allow_downshift: bool = False,
+    allow_fast_fallback: bool = False,
+    force: bool = False,
+    p2_v4_path: str = P2_V4_CHECKPOINT,
+    nanbeige_path: str = NANBEIGE43_CHECKPOINT,
+) -> tuple[str, Optional[str]]:
+    """Verify VRAM headroom for requested_ckpt, transparently downshifting default alias if tight."""
+    if force:
+        return requested_ckpt, None
+
+    vram_free = (vram_total - vram_used) if (vram_total is not None and vram_used is not None) else None
+    req_free = required_free_vram_mb(requested_ckpt)
+    guard_tripped = (
+        external_guard_mb > 0 and vram_used is not None and vram_used > external_guard_mb
+    )
+    insufficient_free = vram_free is not None and vram_free < req_free
+
+    if not insufficient_free and not (guard_tripped and vram_free is None):
+        return requested_ckpt, None
+
+    if allow_downshift and detect_checkpoint_arch(requested_ckpt) == "inkling2":
+        if p2_v4_path != requested_ckpt and os.path.exists(p2_v4_path):
+            p2_req = required_free_vram_mb(p2_v4_path)
+            if vram_free is not None and vram_free >= p2_req:
+                return p2_v4_path, os.path.basename(requested_ckpt)
+        if allow_fast_fallback and os.path.exists(nanbeige_path):
+            nb_req = required_free_vram_mb(nanbeige_path)
+            if vram_free is not None and vram_free >= nb_req:
+                return nanbeige_path, os.path.basename(requested_ckpt)
+
+    raise RuntimeError(
+        f"GPU_BUSY: RX 9060 XT currently has {vram_used or 0:.0f} MB VRAM used by another process "
+        f"(guard threshold {external_guard_mb} MB, free {vram_free or 0:.0f} MB < req {req_free:.0f} MB). "
+        f"Refusing to steal VRAM."
+    )
+
+
 def resolve_checkpoint(model_or_path: Optional[str], default_ckpt: str) -> str:
     if not model_or_path:
         return default_ckpt
@@ -321,6 +436,217 @@ def resolve_checkpoint(model_or_path: Optional[str], default_ckpt: str) -> str:
 # ISOLATED GPU WORKER MODE (`--worker`)
 # =============================================================================
 
+def _parse_nanbeige_response(raw_text: str) -> tuple[str, str, List[Dict[str, Any]]]:
+    import re as _re
+
+    thinking_parts: List[str] = []
+    def _collect_think(m: Any) -> str:
+        t = (m.group(1) or "").strip()
+        if t:
+            thinking_parts.append(t)
+        return ""
+
+    cleaned = _re.sub(r"<think>(.*?)</think>", _collect_think, raw_text, flags=_re.DOTALL)
+    if "<think>" in cleaned and "</think>" not in cleaned:
+        before, after = cleaned.split("<think>", 1)
+        if after.strip():
+            thinking_parts.append(after.strip())
+        cleaned = before
+
+    tool_calls: List[Dict[str, Any]] = []
+    def _collect_tc(m: Any) -> str:
+        body = (m.group(1) or "").strip()
+        try:
+            obj = json.loads(body)
+            if isinstance(obj, dict) and obj.get("name"):
+                args_val = obj.get("arguments", {})
+                if not isinstance(args_val, str):
+                    args_val = json.dumps(args_val, ensure_ascii=False)
+                tool_calls.append(
+                    {
+                        "id": f"call_{uuid.uuid4().hex[:10]}",
+                        "type": "function",
+                        "function": {"name": str(obj["name"]), "arguments": args_val},
+                    }
+                )
+                return ""
+        except Exception:
+            pass
+        return m.group(0)
+
+    cleaned = _re.sub(r"<tool_call>(.*?)</tool_call>", _collect_tc, cleaned, flags=_re.DOTALL)
+    return "\n".join(thinking_parts).strip(), cleaned.strip(), tool_calls
+
+
+def _run_nanbeige_worker(args: argparse.Namespace, in_file: Any, out_file: Any, _send: Any) -> None:
+    import gc
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    nb_portable_dir = os.path.join(repo_root, "portable_nanbeige43")
+    nb_model_dir = args.nanbeige_dir if os.path.isdir(args.nanbeige_dir) else nb_portable_dir
+    for p in (nb_portable_dir, nb_model_dir):
+        if os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+
+    from prime_quant import load_prime_safetensors
+    from nanbeige_prime_runner import NanbeigeFastRunner, fix_nanbeige_rotary_buffers
+    from run_nanbeige_prime import format_prompt_ids
+
+    try:
+        t0 = time.time()
+        tokenizer = AutoTokenizer.from_pretrained(nb_model_dir, trust_remote_code=True)
+        cfg = AutoConfig.from_pretrained(nb_model_dir, trust_remote_code=True)
+        with torch.device("meta"):
+            model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=True, dtype=torch.bfloat16)
+        load_prime_safetensors(model, args.checkpoint, device="cuda")
+        fix_nanbeige_rotary_buffers(model, "cuda")
+        model.eval()
+
+        runner = NanbeigeFastRunner(
+            model=model,
+            tokenizer=tokenizer,
+            max_cache_len=min(int(args.max_cache_len), 4096),
+            kv_quant="int8",
+            vault_budget=min(int(args.vault_budget), 2048),
+            vault_recall=True,
+            kan_bridge=None,
+            kan_alpha=0.0,
+            use_hip_graph=(not args.no_hip_kernels),
+            spec_mode=("off" if args.no_speculative else "auto"),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        torch.cuda.synchronize()
+        load_sec = time.time() - t0
+        _send(
+            {
+                "event": "ready",
+                "ok": True,
+                "arch": "nanbeige43",
+                "load_sec": round(load_sec, 2),
+                "checkpoint": args.checkpoint,
+                "kan_bridge": False,
+                "kan_scale": None,
+                "resident_vram_mb": round(torch.cuda.memory_allocated() / 1e6, 1),
+                "vram_allocated_mb": round(torch.cuda.memory_allocated() / 1e6, 1),
+                "vram_reserved_mb": round(torch.cuda.memory_reserved() / 1e6, 1),
+            }
+        )
+    except Exception as exc:
+        _send({"event": "ready", "ok": False, "error": f"Nanbeige worker startup failed: {type(exc).__name__}: {exc}"})
+        return
+
+    for line in in_file:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception as exc:
+            _send({"ok": False, "error": f"Invalid IPC JSON: {exc}"})
+            continue
+        op = req.get("op")
+        if op == "shutdown":
+            try:
+                _send({"ok": True, "event": "bye"})
+            except BrokenPipeError:
+                pass
+            break
+        if op != "generate":
+            _send({"ok": False, "error": f"Unknown worker op: {op!r}"})
+            continue
+
+        try:
+            messages = req["messages"]
+            max_new_tokens = int(req.get("max_new_tokens", 1024))
+            reasoning_effort = str(req.get("reasoning_effort", "minimal"))
+            temperature = float(req.get("temperature", 0.0))
+            top_p = float(req.get("top_p", 0.95))
+            top_k = int(req.get("top_k", 0))
+            tools = req.get("tools", None)
+            stop_strings = req.get("stop", None)
+            do_stream = bool(req.get("stream", False))
+            enable_thinking = reasoning_effort not in ("none", "minimal")
+
+            inp, query_hint = format_prompt_ids(
+                runner.tokenizer,
+                messages,
+                enable_thinking=enable_thinking,
+                tools=tools,
+                device="cuda",
+            )
+            pieces: List[str] = []
+            last_stats: Dict[str, Any] = {}
+            in_think = False
+            for _, piece, s in runner.generate_stream(
+                input_ids=inp,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p if top_p > 0 else 0.95,
+                top_k=top_k,
+                enable_thinking=enable_thinking,
+                query_hint=query_hint,
+                kan_decode_mode="off",
+                kan_prefill_active=False,
+                _emit_text=True,
+            ):
+                last_stats = s
+                if piece:
+                    pieces.append(piece)
+                    if do_stream:
+                        if "<think>" in piece:
+                            in_think = True
+                        ch = "thinking" if in_think else "content"
+                        clean_piece = piece.replace("<think>", "").replace("</think>", "")
+                        if clean_piece:
+                            _send({"event": "delta", "channel": ch, "text": clean_piece})
+                        if "</think>" in piece:
+                            in_think = False
+
+            raw_text = "".join(pieces)
+            thinking, answer, tool_calls = _parse_nanbeige_response(raw_text)
+            if stop_strings and answer:
+                for st_s in stop_strings:
+                    if isinstance(st_s, str) and st_s and st_s in answer:
+                        answer = answer.split(st_s, 1)[0]
+            if not answer and not tool_calls and thinking:
+                answer = thinking
+
+            gen_n = int(last_stats.get("generated_tokens", len(pieces)))
+            finish_reason = "length" if gen_n >= max_new_tokens else "stop"
+            spec_stats = getattr(runner, "last_spec_stats", {}) or {}
+            stats = {
+                "prompt_tokens": int(last_stats.get("prompt_tokens", int(inp.shape[1]))),
+                "finish_reason": finish_reason,
+                "speculative": {
+                    "avg_tokens_per_verify": float(spec_stats.get("mean_accept_per_verify", 0.0)),
+                },
+            }
+            _send(
+                {
+                    "event": "done",
+                    "ok": True,
+                    "answer": answer,
+                    "thinking": thinking,
+                    "tool_calls": tool_calls,
+                    "raw": raw_text,
+                    "n_tokens": gen_n,
+                    "tok_s": round(float(last_stats.get("decode_tok_s", 0.0)), 2),
+                    "prefill_ms": round(float(last_stats.get("prefill_ms", 0.0)), 1),
+                    "stats": stats,
+                    "vram_allocated_mb": round(torch.cuda.memory_allocated() / 1e6, 1),
+                    "vram_reserved_mb": round(torch.cuda.memory_reserved() / 1e6, 1),
+                }
+            )
+        except Exception as exc:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            _send({"event": "done", "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
 def _run_worker(args: argparse.Namespace) -> None:
     """Isolated GPU worker process. Communicates JSON lines exclusively over private pipe FDs."""
     os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
@@ -336,6 +662,13 @@ def _run_worker(args: argparse.Namespace) -> None:
     def _send(obj: Dict[str, Any]) -> None:
         out_file.write(json.dumps(obj, ensure_ascii=False) + "\n")
         out_file.flush()
+
+    worker_arch = getattr(args, "worker_arch", "auto")
+    if worker_arch == "auto":
+        worker_arch = detect_checkpoint_arch(args.checkpoint)
+    if worker_arch == "nanbeige43":
+        _run_nanbeige_worker(args, in_file, out_file, _send)
+        return
 
     try:
         import gc
@@ -395,6 +728,14 @@ def _run_worker(args: argparse.Namespace) -> None:
             speculative=not args.no_speculative,
             hip_kernels=not args.no_hip_kernels,
         )
+        router_delta_path = os.environ.get("INKLING_ROUTER_DELTA_PATH", "").strip()
+        if router_delta_path and os.path.exists(router_delta_path):
+            try:
+                from train_router_msg_grpo import apply_router_msg_delta
+                apply_router_msg_delta(model, router_delta_path, scale=1.0)
+                print(f"[worker] Applied native router+msg delta from {router_delta_path}", flush=True)
+            except Exception as e:
+                print(f"[worker warning] Failed to apply router delta: {e}", flush=True)
         engine._warmup_compile(need_vault=False)
         torch.cuda.synchronize()
         load_sec = time.time() - t0
@@ -529,9 +870,11 @@ class GPUWorkerManager:
         kan_bridge: Optional[str] = "/data/prime_quant_models/inkling2_kan_bridge_reasoning.pt",
         kan_scale: float = 0.75,
         no_kan_bridge: bool = False,
+        nanbeige_dir: str = NANBEIGE43_DIR,
     ):
         self.src_model = src_model
         self.default_checkpoint = default_checkpoint
+        self.nanbeige_dir = nanbeige_dir
         self.idle_unload_sec = int(idle_unload_sec)
         self.external_vram_guard_mb = int(external_vram_guard_mb)
         self.max_cache_len = int(max_cache_len)
@@ -551,6 +894,8 @@ class GPUWorkerManager:
         self._w_in = None
         self._w_out = None
         self._active_checkpoint: Optional[str] = None
+        self._active_arch: Optional[str] = None
+        self._downshifted_from: Optional[str] = None
         self._last_used_mono: float = 0.0
         self._load_sec: Optional[float] = None
         self._vram_allocated_mb: float = 0.0
@@ -654,6 +999,8 @@ class GPUWorkerManager:
                     self._proc.wait(timeout=2.0)
             self._proc = None
         self._active_checkpoint = None
+        self._active_arch = None
+        self._downshifted_from = None
         self._vram_allocated_mb = 0.0
         self._vram_reserved_mb = 0.0
         self._last_used_mono = 0.0
@@ -666,27 +1013,44 @@ class GPUWorkerManager:
             "sysfs_vram_after_mb": after_sysfs,
         }
 
-    def _ensure_loaded_locked(self, checkpoint: str, force: bool = False) -> None:
-        if self._is_alive_locked() and self._active_checkpoint == checkpoint:
-            return
+    def _ensure_loaded_locked(
+        self,
+        checkpoint: str,
+        force: bool = False,
+        *,
+        allow_downshift: bool = False,
+        allow_fast_fallback: bool = False,
+    ) -> str:
         if self._is_alive_locked():
+            if self._active_checkpoint == checkpoint:
+                return checkpoint
+            if (
+                not force
+                and allow_downshift
+                and self._downshifted_from == os.path.basename(checkpoint)
+                and self._active_checkpoint is not None
+            ):
+                return self._active_checkpoint
             self._unload_locked()
 
         if not os.path.exists(checkpoint):
             raise FileNotFoundError(f"PRIME-Quant checkpoint not found: {checkpoint}")
-        if not os.path.exists(self.src_model):
-            raise FileNotFoundError(f"Inkling-2 source model dir not found: {self.src_model}")
 
-        if not force and self.external_vram_guard_mb > 0:
-            sysfs = read_amdgpu_vram_mb()
-            vram_used = sysfs["sysfs_vram_used_mb"]
-            vram_total = sysfs["sysfs_vram_total_mb"]
-            vram_free = (vram_total - vram_used) if (vram_total is not None and vram_used is not None) else None
-            if vram_used is not None and vram_used > self.external_vram_guard_mb and (vram_free is None or vram_free < 10800.0):
-                raise RuntimeError(
-                    f"GPU_BUSY: RX 9060 XT currently has {vram_used:.0f} MB VRAM used by another process "
-                    f"(guard threshold {self.external_vram_guard_mb} MB, free {vram_free or 0:.0f} MB). Refusing to steal VRAM."
-                )
+        sysfs = read_amdgpu_vram_mb()
+        selected_ckpt, downshifted_from = select_checkpoint_for_vram(
+            checkpoint,
+            sysfs["sysfs_vram_used_mb"],
+            sysfs["sysfs_vram_total_mb"],
+            external_guard_mb=self.external_vram_guard_mb,
+            allow_downshift=allow_downshift,
+            allow_fast_fallback=allow_fast_fallback,
+            force=force,
+        )
+        arch = detect_checkpoint_arch(selected_ckpt)
+        if arch == "inkling2" and not os.path.exists(self.src_model):
+            raise FileNotFoundError(f"Inkling-2 source model dir not found: {self.src_model}")
+        if arch == "nanbeige43" and not os.path.exists(self.nanbeige_dir):
+            raise FileNotFoundError(f"Nanbeige4.3-3B model dir not found: {self.nanbeige_dir}")
 
         p2c_r, p2c_w = os.pipe()
         c2p_r, c2p_w = os.pipe()
@@ -701,14 +1065,18 @@ class GPUWorkerManager:
             sys.executable,
             os.path.abspath(__file__),
             "--worker",
+            "--worker-arch",
+            arch,
             "--fd-in",
             str(p2c_r),
             "--fd-out",
             str(c2p_w),
             "--src-model",
             self.src_model,
+            "--nanbeige-dir",
+            self.nanbeige_dir,
             "--checkpoint",
-            checkpoint,
+            selected_ckpt,
             "--max-cache-len",
             str(self.max_cache_len),
             "--vault-mode",
@@ -768,13 +1136,16 @@ class GPUWorkerManager:
         self._proc = proc
         self._w_in = w_in
         self._w_out = w_out
-        self._active_checkpoint = checkpoint
+        self._active_checkpoint = selected_ckpt
+        self._active_arch = str(ready_msg.get("arch") or arch)
+        self._downshifted_from = downshifted_from
         self._load_sec = float(ready_msg.get("load_sec", 0.0))
         self._vram_allocated_mb = float(ready_msg.get("vram_allocated_mb", 0.0))
         self._vram_reserved_mb = float(ready_msg.get("vram_reserved_mb", 0.0))
         self._kan_bridge_active = bool(ready_msg.get("kan_bridge", False))
         self._kan_scale = float(ready_msg.get("kan_scale", self.kan_scale)) if self._kan_bridge_active else None
         self._last_used_mono = time.monotonic()
+        return selected_ckpt
 
     def status(self) -> Dict[str, Any]:
         sysfs = read_amdgpu_vram_mb()
@@ -794,7 +1165,9 @@ class GPUWorkerManager:
             "worker_pid": proc.pid if loaded and proc is not None else None,
             "loaded": loaded,
             "busy": self._busy,
+            "arch": self._active_arch if loaded else None,
             "checkpoint": os.path.basename(active_ckpt) if active_ckpt else None,
+            "downshifted_from": self._downshifted_from if loaded else None,
             "default_checkpoint": os.path.basename(self.default_checkpoint),
             "kan_bridge": self._kan_bridge_active if loaded else False,
             "kan_scale": self._kan_scale if loaded and self._kan_bridge_active else None,
@@ -822,11 +1195,14 @@ class GPUWorkerManager:
 
     def warmup(self, model: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
         ckpt = resolve_checkpoint(model, self.default_checkpoint)
+        allow_ds = is_default_inkling_model(model)
         with self._lock:
-            self._ensure_loaded_locked(ckpt, force=force)
+            active = self._ensure_loaded_locked(ckpt, force=force, allow_downshift=allow_ds)
             return {
                 "loaded": True,
-                "checkpoint": os.path.basename(ckpt),
+                "arch": self._active_arch,
+                "checkpoint": os.path.basename(active),
+                "downshifted_from": self._downshifted_from,
                 "load_sec": self._load_sec,
                 "vram_allocated_mb": self._vram_allocated_mb,
                 "vram_reserved_mb": self._vram_reserved_mb,
@@ -852,14 +1228,21 @@ class GPUWorkerManager:
         stop: Optional[List[str]] = None,
         on_delta: Optional[Any] = None,
         force: bool = False,
+        allow_fast_fallback: bool = False,
         track_cloud_savings: bool = False,
         savings_mode: str = "compress",
     ) -> Dict[str, Any]:
         ckpt = resolve_checkpoint(model, self.default_checkpoint)
+        allow_ds = is_default_inkling_model(model)
         with self._lock:
             self._busy = True
             try:
-                self._ensure_loaded_locked(ckpt, force=force)
+                active_ckpt = self._ensure_loaded_locked(
+                    ckpt,
+                    force=force,
+                    allow_downshift=allow_ds,
+                    allow_fast_fallback=allow_fast_fallback,
+                )
                 payload: Dict[str, Any] = {
                     "op": "generate",
                     "messages": messages,
@@ -949,7 +1332,9 @@ class GPUWorkerManager:
                 res["cloud_input_tokens_saved_est"] = in_saved
                 res["cloud_output_tokens_saved_est"] = out_saved
                 res["cloud_tokens_saved_est"] = saved_est
-                res["checkpoint"] = os.path.basename(ckpt)
+                res["checkpoint"] = os.path.basename(active_ckpt)
+                res["arch"] = self._active_arch
+                res["downshifted_from"] = self._downshifted_from
                 return res
             finally:
                 self._busy = False
@@ -1000,6 +1385,8 @@ try:
         min_answer_tokens: int = 0
         include_reasoning: bool = True
         force_gpu: bool = False
+        allow_fast_fallback: bool = False
+        smart_mode: Optional[str] = None  # None | "auto" | "code" | "math" | "reasoning" | "chat" | "off"
         # Cross-Conversation RAG extensions (0 MB VRAM CPU ONNX + FTS5)
         use_rag: Any = False  # False | True | "auto"
         rag_top_k: int = 6
@@ -1024,6 +1411,7 @@ try:
         max_thinking_tokens: int = 512
         min_answer_tokens: int = 256
         force_gpu: bool = False
+        allow_fast_fallback: bool = True
         savings_mode: str = "compress"  # "compress" | "draft" | "chat_offload"
         # Cross-Conversation RAG extensions
         use_rag: Any = False  # False | True | "auto"
@@ -1374,11 +1762,21 @@ def create_app(manager: GPUWorkerManager):
         for mid in (
             "prime-quant/inkling-2-mini",
             "prime-quant/inkling-2-mini-rag",
+            "prime-quant/inkling-2-mini-smart",
+            "prime-quant/inkling-2-mini-smart-rag",
+            "prime-quant/inkling-2-mini-tir",
+            "prime-quant/inkling-2-mini-tir-rag",
+            "prime-quant/inkling-2-mini-3bit",
+            "prime-quant/inkling-2-mini-3bit-rag",
+            "inkling-2-mini-p2-v4",
+            "inkling-2-mini-p2-v4-rag",
             "inkling-2-mini-maxcomp",
             "inkling-2-mini-looptop8",
             "inkling-2-mini-looptop8-rag",
             "prime-quant/inkling-2-mini-abliterated",
             "prime-quant/inkling-2-mini-abliterated-rag",
+            "prime-quant/nanbeige-3b",
+            "prime-quant/nanbeige-3b-rag",
         ):
             models.append(
                 {
@@ -1453,6 +1851,7 @@ def create_app(manager: GPUWorkerManager):
                 max_thinking_tokens=think_cap,
                 min_answer_tokens=min_ans,
                 force=req.force_gpu,
+                allow_fast_fallback=req.allow_fast_fallback,
                 track_cloud_savings=True,
                 savings_mode=req.savings_mode,
             )
@@ -1477,6 +1876,8 @@ def create_app(manager: GPUWorkerManager):
             "cloud_output_tokens_saved_est": res.get("cloud_output_tokens_saved_est", 0),
             "cloud_tokens_saved_est": res.get("cloud_tokens_saved_est", 0),
             "checkpoint": res.get("checkpoint"),
+            "arch": res.get("arch"),
+            "downshifted_from": res.get("downshifted_from"),
         }
         if rag_meta is not None:
             out_payload["rag"] = rag_meta
@@ -1533,6 +1934,143 @@ def create_app(manager: GPUWorkerManager):
         comp_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
 
+        _this_dir = os.path.dirname(os.path.abspath(__file__))
+        if _this_dir not in sys.path:
+            sys.path.insert(0, _this_dir)
+        from inkling_smart_engine import InklingSmartEngine, classify_smart_route
+
+        has_user_msg = any(m.get("role") == "user" for m in msgs)
+        last_user_idx = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["role"] == "user"), len(msgs) - 1) if msgs else 0
+        prefix_msgs = msgs[:last_user_idx]
+        user_prompt = str(msgs[last_user_idx].get("content") or "") if msgs else ""
+        req_smart_mode = (req.smart_mode or "").strip().lower()
+        default_route_guess = (
+            classify_smart_route(user_prompt)
+            if (has_user_msg and is_default_inkling_model(req.model) and len(user_prompt) <= 2400)
+            else "chat"
+        )
+        use_smart = (
+            (not req.tools)
+            and (getattr(req, "response_format", None) is None)
+            and (req_smart_mode != "off")
+            and (
+                is_smart_inkling_model(req.model)
+                or req_smart_mode in ("auto", "code", "math", "reasoning", "tir")
+                or (is_default_inkling_model(req.model) and default_route_guess != "chat")
+            )
+        )
+        if use_smart:
+            smart_max_new = max(1024, min(int(max_toks), 2048))
+            smart_think = min(600, int(req.max_thinking_tokens) if int(req.max_thinking_tokens) > 0 else 600)
+            eff_smart = "medium" if eff in ("low", "minimal", "none") else eff
+
+            class _ServerManagerAdapter:
+                def __init__(self) -> None:
+                    self.prompt_tokens = 0
+                    self.completion_tokens = 0
+                    self.last_res: Dict[str, Any] = {}
+
+                def generate(self, prompt_or_msgs: Any, **kw: Any) -> Dict[str, Any]:
+                    if isinstance(prompt_or_msgs, list):
+                        turn_msgs = list(prefix_msgs) + list(prompt_or_msgs)
+                    else:
+                        turn_msgs = list(prefix_msgs) + [{"role": "user", "content": str(prompt_or_msgs)}]
+                    raw_stop = kw.get("stop_strings") if kw.get("stop_strings") is not None else kw.get("stop", stop_list)
+                    if isinstance(raw_stop, str):
+                        turn_stop = [raw_stop] if raw_stop else stop_list
+                    elif isinstance(raw_stop, list):
+                        turn_stop = [str(s) for s in raw_stop if isinstance(s, str) and s] or stop_list
+                    else:
+                        turn_stop = stop_list
+                    res_turn = manager.generate(
+                        turn_msgs,
+                        model=req.model,
+                        max_new_tokens=int(kw.get("max_new_tokens", smart_max_new)),
+                        reasoning_effort=str(kw.get("reasoning_effort", eff_smart)),
+                        temperature=float(kw.get("temperature", 0.0)),
+                        top_p=float(kw.get("top_p", 1.0)),
+                        top_k=req.top_k,
+                        min_p=req.min_p,
+                        repeat_penalty=float(req.repeat_penalty),
+                        presence_penalty=req.presence_penalty,
+                        max_thinking_tokens=int(kw.get("max_thinking_tokens", smart_think)),
+                        min_answer_tokens=0,
+                        seed=kw.get("seed", req.seed),
+                        stop=turn_stop,
+                        force=req.force_gpu,
+                        allow_fast_fallback=req.allow_fast_fallback,
+                        track_cloud_savings=True,
+                        savings_mode="chat_offload",
+                    )
+                    st = res_turn.get("stats") or {}
+                    self.prompt_tokens += int(st.get("prompt_tokens", 0))
+                    self.completion_tokens += int(res_turn.get("n_tokens", 0))
+                    self.last_res = res_turn
+                    return res_turn
+
+            adapter = _ServerManagerAdapter()
+            smart_eng = InklingSmartEngine(adapter, sandbox_timeout=2.5)
+            model_lower = (req.model or "").strip().lower()
+            if req_smart_mode in ("auto", "code", "tir", "math", "reasoning", "chat"):
+                smart_mode_arg = req_smart_mode
+            elif model_lower.endswith("-tir") or model_lower.endswith("-tir-rag"):
+                smart_mode_arg = "tir"
+            else:
+                smart_mode_arg = "auto"
+
+            try:
+                smart_answer = await asyncio.to_thread(
+                    smart_eng.solve_auto,
+                    user_prompt,
+                    mode=smart_mode_arg,
+                    reasoning_effort=eff_smart,
+                    max_new_tokens=smart_max_new,
+                    max_thinking_tokens=smart_think,
+                    seed=req.seed if req.seed is not None else 42,
+                )
+            except RuntimeError as exc:
+                code = 503 if "GPU_BUSY" in str(exc) else 500
+                raise HTTPException(status_code=code, detail=str(exc))
+
+            if req.stream:
+                async def _smart_sse():
+                    yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model, 'choices': [{'index': 0, 'delta': {'content': smart_answer}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': adapter.prompt_tokens, 'completion_tokens': adapter.completion_tokens, 'total_tokens': adapter.prompt_tokens + adapter.completion_tokens}}, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(
+                    _smart_sse(),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+
+            last_res = adapter.last_res
+            pq_meta: Dict[str, Any] = {
+                "checkpoint": last_res.get("checkpoint"),
+                "arch": last_res.get("arch"),
+                "downshifted_from": last_res.get("downshifted_from"),
+                "tok_s": last_res.get("tok_s"),
+                "prefill_ms": last_res.get("prefill_ms"),
+                "smart": smart_eng.last_trace,
+            }
+            if rag_meta is not None:
+                pq_meta["rag"] = rag_meta
+
+            return {
+                "id": comp_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": req.model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": smart_answer}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": adapter.prompt_tokens,
+                    "completion_tokens": adapter.completion_tokens,
+                    "total_tokens": adapter.prompt_tokens + adapter.completion_tokens,
+                },
+                "prime_quant": pq_meta,
+            }
+
         if req.stream:
             loop = asyncio.get_running_loop()
             q_events: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -1560,6 +2098,7 @@ def create_app(manager: GPUWorkerManager):
                         stop=stop_list,
                         on_delta=_on_delta,
                         force=req.force_gpu,
+                        allow_fast_fallback=req.allow_fast_fallback,
                         track_cloud_savings=True,
                         savings_mode="chat_offload",
                     )
@@ -1698,6 +2237,7 @@ def create_app(manager: GPUWorkerManager):
                 tools=req.tools,
                 stop=stop_list,
                 force=req.force_gpu,
+                allow_fast_fallback=req.allow_fast_fallback,
                 track_cloud_savings=True,
                 savings_mode="chat_offload",
             )
@@ -1723,6 +2263,8 @@ def create_app(manager: GPUWorkerManager):
 
         pq_meta: Dict[str, Any] = {
             "checkpoint": res.get("checkpoint"),
+            "arch": res.get("arch"),
+            "downshifted_from": res.get("downshifted_from"),
             "tok_s": res["tok_s"],
             "prefill_ms": res["prefill_ms"],
             "speculative": stats.get("speculative"),
@@ -1756,11 +2298,13 @@ def create_app(manager: GPUWorkerManager):
 def main() -> None:
     ap = argparse.ArgumentParser(description="PRIME-Quant Inkling-2-Mini Local Daemon + OpenAI Server")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--worker-arch", type=str, default="auto", help=argparse.SUPPRESS)
     ap.add_argument("--fd-in", type=int, default=-1, help=argparse.SUPPRESS)
     ap.add_argument("--fd-out", type=int, default=-1, help=argparse.SUPPRESS)
     ap.add_argument("--host", type=str, default=DEFAULT_HOST)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--src-model", type=str, default=DEFAULT_SRC_MODEL)
+    ap.add_argument("--nanbeige-dir", type=str, default=NANBEIGE43_DIR)
     ap.add_argument("--checkpoint", type=str, default=DEFAULT_CHECKPOINT)
     ap.add_argument("--idle-unload-sec", type=int, default=DEFAULT_IDLE_UNLOAD_SEC)
     ap.add_argument("--external-vram-guard-mb", type=int, default=DEFAULT_EXTERNAL_VRAM_GUARD_MB)
@@ -1800,6 +2344,7 @@ def main() -> None:
         kan_bridge=args.kan_bridge,
         kan_scale=args.kan_scale,
         no_kan_bridge=args.no_kan_bridge,
+        nanbeige_dir=args.nanbeige_dir,
     )
 
     def _cleanup(*_a: Any) -> None:

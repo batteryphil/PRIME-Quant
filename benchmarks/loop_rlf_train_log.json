@@ -1,0 +1,141 @@
+{
+  "kept_stage": "grpo_only",
+  "best_scale": 0.5,
+  "wt2_ppl": {
+    "base": 7.560694694519043,
+    "stage1": 7.560694694519043,
+    "grpo_s10": 7.566102504730225,
+    "grpo_s05": 7.5683159828186035,
+    "final": 7.5683159828186035
+  },
+  "stage1_history": [],
+  "dev": {
+    "total": 18,
+    "base": 13,
+    "stage1": 13,
+    "grpo_s10": 12,
+    "grpo_s05": 13,
+    "final": 13
+  },
+  "grpo": {
+    "updates": 3,
+    "mixed_batches": 3,
+    "logs": [
+      {
+        "upd": 1,
+        "task": "rlf_gsm_1500",
+        "cat": "math_gsm",
+        "ok": 5,
+        "G": 6,
+        "pg_loss": -0.0295,
+        "kl": 0.0,
+        "up_norms": [
+          0.1524,
+          0.1524,
+          0.1512
+        ]
+      },
+      {
+        "task": "train_math_0",
+        "cat": "math_mod",
+        "ok": 6,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "upd": 2,
+        "task": "train_logic_0",
+        "cat": "logic_trap",
+        "ok": 5,
+        "G": 6,
+        "pg_loss": 0.0103,
+        "kl": 0.0002,
+        "up_norms": [
+          0.2393,
+          0.24,
+          0.2361
+        ]
+      },
+      {
+        "task": "train_trace_0",
+        "cat": "code_trace",
+        "ok": 0,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "task": "rlf_gsm_1501",
+        "cat": "math_gsm",
+        "ok": 6,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "task": "train_math_1",
+        "cat": "math_mod",
+        "ok": 6,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "task": "train_logic_1",
+        "cat": "logic_trap",
+        "ok": 6,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "task": "train_trace_1",
+        "cat": "code_trace",
+        "ok": 0,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "task": "rlf_gsm_1502",
+        "cat": "math_gsm",
+        "ok": 6,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "task": "train_math_2",
+        "cat": "math_mod",
+        "ok": 6,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "upd": 3,
+        "task": "train_logic_2",
+        "cat": "logic_trap",
+        "ok": 4,
+        "G": 6,
+        "pg_loss": -0.0525,
+        "kl": 0.0006,
+        "up_norms": [
+          0.2999,
+          0.3025,
+          0.2986
+        ]
+      },
+      {
+        "task": "train_trace_2",
+        "cat": "code_trace",
+        "ok": 0,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "task": "rlf_gsm_1503",
+        "cat": "math_gsm",
+        "ok": 6,
+        "G": 6,
+        "skipped": true
+      }
+    ]
+  },
+  "out_s1": "/data/prime_quant_models/inkling2_loop_rlf_s1.pt",
+  "out_best": "/data/prime_quant_models/inkling2_loop_rlf_best.pt",
+  "wall_sec": 793.66
+}

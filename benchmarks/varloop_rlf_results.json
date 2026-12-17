@@ -1,0 +1,97 @@
+{
+  "model": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+  "gate_path": "/data/prime_quant_models/inkling2_varloop_rlf_gate.pt",
+  "wt_metrics": {
+    "ppl_p3": 6.1158,
+    "ppl_p4": 6.0523,
+    "ppl_p5": 6.049,
+    "mean_p_halt_low_ent": 0.5887,
+    "mean_p_halt_high_ent": 0.4177
+  },
+  "runs": {
+    "p3_base": {
+      "mode": "p3_base",
+      "code_trace": "12/20",
+      "gsm8k": "10/10",
+      "total": "22/30",
+      "total_acc": 0.7333,
+      "wikitext2_ppl": 6.1158,
+      "mean_loops": 3.0,
+      "exit_hist": {
+        "3": 12268,
+        "4": 0,
+        "5": 0
+      },
+      "exit_pct": {
+        "3": 1.0,
+        "4": 0.0,
+        "5": 0.0
+      },
+      "avg_tok_s": 87.01,
+      "elapsed_min": 3.03
+    },
+    "p4_fixed": {
+      "mode": "p4_fixed",
+      "code_trace": "12/20",
+      "gsm8k": "10/10",
+      "total": "22/30",
+      "total_acc": 0.7333,
+      "wikitext2_ppl": 6.0523,
+      "mean_loops": 4.0,
+      "exit_hist": {
+        "3": 0,
+        "4": 12323,
+        "5": 0
+      },
+      "exit_pct": {
+        "3": 0.0,
+        "4": 1.0,
+        "5": 0.0
+      },
+      "avg_tok_s": 68.34,
+      "elapsed_min": 3.82
+    },
+    "p5_fixed": {
+      "mode": "p5_fixed",
+      "code_trace": "12/20",
+      "gsm8k": "10/10",
+      "total": "22/30",
+      "total_acc": 0.7333,
+      "wikitext2_ppl": 6.049,
+      "mean_loops": 5.0,
+      "exit_hist": {
+        "3": 0,
+        "4": 0,
+        "5": 12089
+      },
+      "exit_pct": {
+        "3": 0.0,
+        "4": 0.0,
+        "5": 1.0
+      },
+      "avg_tok_s": 56.29,
+      "elapsed_min": 4.52
+    },
+    "rlf_adaptive": {
+      "mode": "rlf_adaptive",
+      "code_trace": "12/20",
+      "gsm8k": "10/10",
+      "total": "22/30",
+      "total_acc": 0.7333,
+      "wikitext2_ppl": 6.049,
+      "mean_loops": 3.053,
+      "exit_hist": {
+        "3": 11622,
+        "4": 522,
+        "5": 63
+      },
+      "exit_pct": {
+        "3": 0.9521,
+        "4": 0.0428,
+        "5": 0.0052
+      },
+      "avg_tok_s": 22.48,
+      "elapsed_min": 9.94
+    }
+  }
+}

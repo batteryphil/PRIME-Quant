@@ -55,6 +55,7 @@ from prime_quant.live_runtime import (
 from inkling2_kernels import (
     attn_res_1launch_triton,
     attn_res_step_triton,
+    csa_select_topk_tiles_gpu,
     dense_gemv_triton,
     dyn_short_conv1d_step_res_triton,
     inkling2_decode_attn_gqa_splitkv_triton,
@@ -79,6 +80,7 @@ from speculative_inkling2 import (
     verify_speculative_logits,
 )
 from vault_inkling_cache import VaultInklingCache
+from inkling_grad_utils import capture_original_inkling_ops, run_text_model_with_grafts
 
 # Special token IDs from Inkling-2-Mini tokenizer_config.json
 TOK_MESSAGE_MODEL = 200001
@@ -307,6 +309,7 @@ def install_inkling2_fast_ops() -> None:
     global _PATCHED
     if _PATCHED:
         return
+    capture_original_inkling_ops()
     _PATCHED = True
     torch._dynamo.config.recompile_limit = 64
 
@@ -860,6 +863,11 @@ def install_inkling2_fast_ops() -> None:
                 slot_pos=cache.slot_pos_gpu if is_vault else None,
                 k_scale=k_sc, v_scale=v_sc,
             )
+            use_csa = is_vault and cache.csa_topk_tiles > 0
+            rec_tm = use_csa and cache.is_csa_anchor(cli)
+            use_ct = use_csa and cache.is_csa_follower(cli)
+            if rec_tm:
+                cache.csa_tile_max_gpu.fill_(-0x7F000000)
             attn_out = inkling2_decode_attn_gqa_splitkv_triton(
                 q_out, cache_layer.keys, cache_layer.values, rel_out, attn.relative_position_bias._proj_c,
                 sinks, cur_pos, attn.scaling, is_sliding=False,
@@ -869,7 +877,18 @@ def install_inkling2_fast_ops() -> None:
                 vault_bias=(cache.vault_bias_gpu if (is_vault and cache.has_vault_bias) else None),
                 o_gate=o_gate, num_splits=8,
                 k_scale=k_sc, v_scale=v_sc,
+                tile_max=cache.csa_tile_max_gpu if rec_tm else None,
+                csa_tiles=cache.csa_active_tiles_gpu if use_ct else None,
+                csa_n_tiles=cache.csa_n_active_gpu if use_ct else None,
             )
+            if rec_tm:
+                pin_t = max(1, (cache.pin_prefix + 63) // 64)
+                rec_t = max(2, (cache.recent_keep + 63) // 64)
+                csa_select_topk_tiles_gpu(
+                    cache.csa_tile_max_gpu, cache.n_valid_gpu,
+                    cache.csa_active_tiles_gpu, cache.csa_n_active_gpu,
+                    topk_tiles=cache.csa_topk_tiles, pin_tiles=pin_t, recent_tiles=rec_t,
+                )
 
         # ---- 4. Ultra-Fused 1-Launch RDNA4 HIP O_proj + PostAttn ShortConv (FP32 or BF16!) + Residual / BS Append ----
         if (
@@ -1035,19 +1054,30 @@ def install_inkling2_fast_ops() -> None:
             num_loop_layers = loop_end - loop_start
 
             # Pre-loop layers (L0..L5)
-            for layer in self.layers[:loop_start]:
+            _eng = getattr(self, "_active_engram", None)
+            for _l_idx, layer in enumerate(self.layers[:loop_start]):
                 hidden_states = _fast_decoder_layer_decode(layer, hidden_states, bs_cur, s_cur, None, cache, 0)
                 if layer.is_block_boundary:
                     s_cur += 1
+                if _eng is not None and _l_idx == 2:
+                    hidden_states = _eng(hidden_states)
 
             pre_loop_h = hidden_states
             num_pre = s_cur
+            _rlf = getattr(self, "_active_loop_rlf", None)
+            _rlf_prev_h = pre_loop_h if _rlf is not None else None
+            _rlf_z = _rlf.init_state(_rlf_prev_h) if _rlf is not None else None
 
             # First pass over loop layers (L6..L17)
             for layer in self.layers[loop_start:loop_end]:
                 hidden_states = _fast_decoder_layer_decode(layer, hidden_states, bs_cur, s_cur, None, cache, 0)
                 if layer.is_block_boundary:
                     s_cur += 1
+
+            _vg = getattr(self, "_active_varloop_gate", None)
+            _vg_mode = getattr(self, "_varloop_mode", "p3")
+            _vg_stats = getattr(self, "_varloop_stats", None)
+            _vg_exited_p2 = False
 
             # Subsequent loop passes (passes 2 & 3)
             for loop_idx in range(1, self.config.loop_num_passes):
@@ -1057,6 +1087,9 @@ def install_inkling2_fast_ops() -> None:
                 _kb = getattr(self, "_active_kan_bridge", None)
                 if _kb is not None:
                     prev_h = _kb.step(prev_h, loop_idx)
+                if _rlf is not None:
+                    prev_h, _rlf_z = _rlf.step(loop_idx - 1, prev_h, _rlf_prev_h, _rlf_z)
+                    _rlf_prev_h = prev_h
 
                 bs_next = bs_b if (bs_cur is bs_a) else bs_a
                 if loop_idx == 1 and num_pre > 0:
@@ -1076,6 +1109,87 @@ def install_inkling2_fast_ops() -> None:
                     if layer.is_block_boundary:
                         s_cur += 1
 
+                if (
+                    loop_idx == 1
+                    and _vg is not None
+                    and getattr(_vg, "enable_p2_exit", False)
+                    and _vg_mode in ("p2_exit", "adaptive_234")
+                ):
+                    _exit_p2 = (_vg_mode == "p2_exit")
+                    if _vg_mode == "adaptive_234":
+                        _tau_p2 = float(getattr(self, "_varloop_p2_threshold", 0.85))
+                        _p2_h = float(torch.sigmoid(_vg.p2_halt_logit(hidden_states)).item())
+                        if _p2_h >= _tau_p2:
+                            _exit_p2 = True
+                    if _exit_p2:
+                        hidden_states = _vg.apply_p2_exit(hidden_states)
+                        if _vg_mode == "adaptive_234" and cache is not None:
+                            from inkling_varloop_gate import _copy_cache_step
+                            _pos_now = int(_GRAPH_POS[0].item())
+                            _src_base = self.config.num_hidden_layers
+                            for _rp in range(1, (self.config.loop_num_passes - 1) + _vg.extra_passes):
+                                _dst_base = self.config.num_hidden_layers + _rp * num_loop_layers
+                                for _li in range(num_loop_layers):
+                                    _copy_cache_step(cache, _src_base + _li, _dst_base + _li, _pos_now)
+                        if _vg_stats is not None:
+                            _vg_stats[2] = _vg_stats.get(2, 0) + 1
+                        _vg_exited_p2 = True
+                        break
+
+            if (not _vg_exited_p2) and _vg is not None and _vg_mode not in ("p3", "p2_exit"):
+                from inkling_varloop_gate import _copy_cache_step
+                _vg_tau = float(getattr(self, "_varloop_halt_threshold", 0.504))
+                _used_p = int(self.config.loop_num_passes)
+                _target_ex = 1 if _vg_mode in ("p4", "adaptive_234") else _vg.extra_passes
+                for _vk in range(_vg.extra_passes):
+                    if _vk >= _target_ex:
+                        break
+                    _halt = False
+                    if _vg_mode in ("adaptive", "adaptive_234"):
+                        _ph = float(torch.sigmoid(_vg.halt_logit(_vk, hidden_states)).item())
+                        if _ph >= _vg_tau:
+                            _halt = True
+                    if _halt:
+                        if _vg_mode in ("adaptive", "adaptive_234") and cache is not None:
+                            _pos_now = int(_GRAPH_POS[0].item())
+                            _src_base = self.config.num_hidden_layers + (self.config.loop_num_passes + _vk - 2) * num_loop_layers
+                            for _rk in range(_vk, _vg.extra_passes):
+                                _dst_base = self.config.num_hidden_layers + (self.config.loop_num_passes + _rk - 1) * num_loop_layers
+                                for _li in range(num_loop_layers):
+                                    _copy_cache_step(cache, _src_base + _li, _dst_base + _li, _pos_now)
+                        break
+                    prev_bs = bs_cur[num_pre + 1 :]
+                    prev_s = s_cur - (num_pre + 1)
+                    prev_h = hidden_states
+                    prev_h_msg = _vg.adapt_msg(_vk, prev_h)
+                    bs_core = bs_b if (bs_cur is bs_a) else bs_a
+                    if num_pre > 0:
+                        bs_core[:num_pre].copy_(bs_cur[:num_pre])
+                    s_core = num_pre
+                    h_core = pre_loop_h
+                    _c_off = self.config.num_hidden_layers + (self.config.loop_num_passes + _vk - 1) * num_loop_layers - loop_start
+                    for loop_layer_idx, layer in enumerate(self.layers[loop_start:loop_end]):
+                        messages = attn_res_1launch_triton(
+                            prev_bs, prev_h_msg, self.message_input.query[loop_layer_idx], prev_s, ln_w=None
+                        )
+                        h_core = _fast_decoder_layer_decode(
+                            layer, h_core, bs_core, s_core, messages, cache, _c_off
+                        )
+                        if layer.is_block_boundary:
+                            s_core += 1
+                    hidden_states, _bs_blend = _vg.apply_step_flat(
+                        _vk, prev_h, bs_cur[num_pre:s_cur], h_core, bs_core[num_pre:s_core]
+                    )
+                    bs_cur[num_pre:s_cur].copy_(_bs_blend)
+                    _used_p += 1
+                if _vg_stats is not None:
+                    _vg_stats[_used_p] = _vg_stats.get(_used_p, 0) + 1
+            elif (not _vg_exited_p2) and _vg_stats is not None:
+                _vg_stats[int(self.config.loop_num_passes)] = _vg_stats.get(int(self.config.loop_num_passes), 0) + 1
+
+            if _rlf is not None and not _vg_exited_p2:
+                hidden_states, _rlf_z = _rlf.step(int(self.config.loop_num_passes) - 1, hidden_states, _rlf_prev_h, _rlf_z)
+
             # Post-loop layers (L18..L23)
             for layer in self.layers[loop_end:]:
                 hidden_states = _fast_decoder_layer_decode(layer, hidden_states, bs_cur, s_cur, None, cache, 0)
@@ -1087,7 +1201,52 @@ def install_inkling2_fast_ops() -> None:
                 bs_cur, hidden_states, self.final_input.query, s_cur,
                 ln_w=self.norm.weight, eps_ln=self.norm.variance_epsilon, shared_ln_w=True,
             ).view(1, 1, H)
+            _als = getattr(self, "_active_als_vec", None)
+            if _als is not None:
+                h_final = h_final + _als.view(1, 1, -1).to(h_final.dtype)
             return mik.MoeModelOutputWithPast(last_hidden_state=h_final, cache=cache)
+
+        _kb = getattr(self, "_active_kan_bridge", None)
+        _eng = getattr(self, "_active_engram", None)
+        _rlf_pre = getattr(self, "_active_loop_rlf", None)
+        _als_pre = getattr(self, "_active_als_vec", None)
+        if _kb is not None or _eng is not None or _rlf_pre is not None or _als_pre is not None:
+            _eng_tbl = getattr(self, "_active_engram_table", None)
+            _e_vec = None
+            if _eng is not None and _eng_tbl is not None and input_ids is not None:
+                e_cpu, _ = _eng_tbl.lookup(input_ids)
+                dev = inputs_embeds.device if inputs_embeds is not None else input_ids.device
+                _e_vec = e_cpu.to(device=dev, dtype=torch.bfloat16, non_blocking=True)
+            out_g, _ = run_text_model_with_grafts(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                kan_bridge=_kb,
+                engram_mod=_eng,
+                engram_vec=_e_vec,
+                loop_rlf=_rlf_pre,
+                als_vec=_als_pre,
+                **kwargs,
+            )
+            return out_g
+
+        _vg = getattr(self, "_active_varloop_gate", None)
+        _vg_mode = getattr(self, "_varloop_mode", "p3")
+        if _vg is not None and _vg_mode != "p3":
+            from inkling_varloop_gate import prefill_with_varloop_gate
+            return prefill_with_varloop_gate(
+                self, _vg, _vg_mode,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
 
         return orig_text_model_fwd(
             self,
@@ -1238,6 +1397,7 @@ class Inkling2GraphEngine:
         vault_recall: bool = True,
         vault_chunk_size: int = 1024,
         kv_quant: str = "int8",
+        csa_topk_tiles: int = 0,
         pin_prefix: int = 128,
         reuse_prefix: bool = False,
         speculative: bool = True,
@@ -1254,13 +1414,15 @@ class Inkling2GraphEngine:
         self.vault_recall = bool(vault_recall)
         self.vault_chunk_size = int(vault_chunk_size)
         self.kv_quant = str(kv_quant).lower()
-        assert self.kv_quant in ("bf16", "int8"), f"Unsupported kv_quant={kv_quant!r}"
+        assert self.kv_quant in ("bf16", "int8", "fp4"), f"Unsupported kv_quant={kv_quant!r}"
+        self.csa_topk_tiles = int(csa_topk_tiles)
         self.pin_prefix = int(pin_prefix)
         self.reuse_prefix = bool(reuse_prefix)
         self.speculative = bool(speculative)
         self.hip_kernels = bool(hip_kernels)
         self._live_vault_cache: Optional[VaultInklingCache] = None
         self._live_token_ids: List[int] = []
+        self._last_gen_ids: List[int] = []
         self._warmed = False
         self._warmed_vault_quant: Optional[str] = None
         self._warmed_spec_static = False
@@ -1270,9 +1432,16 @@ class Inkling2GraphEngine:
         fuse_inkling2_model_weights(self.model)
 
     def _can_use_speculative(self) -> bool:
-        if not self.speculative or get_hip_rdna4_ext() is None:
+        if not self.speculative or self.kv_quant == "fp4" or get_hip_rdna4_ext() is None:
             return False
         lm_mod = self.model.model.language_model
+        if (
+            getattr(lm_mod, "_active_engram", None) is not None
+            or getattr(lm_mod, "_active_kan_bridge", None) is not None
+            or getattr(lm_mod, "_active_loop_rlf", None) is not None
+            or getattr(lm_mod, "_active_als_vec", None) is not None
+        ):
+            return False
         if getattr(lm_mod.layers[0].self_attn, "_fused_5_qp", None) is None:
             return False
         lm = self.model.lm_head
@@ -1322,6 +1491,12 @@ class Inkling2GraphEngine:
         can_spec = self._can_use_speculative()
         hip_ext = get_hip_rdna4_ext() if can_spec else None
 
+        _eng = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_active_engram", None)
+        _eng_tbl = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_active_engram_table", None)
+        if _eng is not None and _eng_tbl is not None:
+            _eng_tbl.init_stream([1, 2, 3, 4])
+            _eng.update_stream_vec(_eng_tbl.lookup_step(5))
+
         if (not self._warmed) or (can_spec and not need_vault and not self._warmed_spec_static):
             sc = StaticCache(config=self.model.config.text_config, max_cache_len=min(self.max_cache_len, 1024))
             dummy = torch.tensor([[1, 2, 3, 4]], device=self.device, dtype=torch.long)
@@ -1348,10 +1523,12 @@ class Inkling2GraphEngine:
             torch.cuda.synchronize()
             self._warmed = True
 
-        if need_vault and (self._warmed_vault_quant != self.kv_quant or (can_spec and self._warmed_spec_vault_quant != self.kv_quant)):
+        vault_key = (self.kv_quant, self.csa_topk_tiles > 0)
+        if need_vault and (self._warmed_vault_quant != vault_key or (can_spec and self._warmed_spec_vault_quant != self.kv_quant)):
             vc = VaultInklingCache(
                 self.model.config.text_config, tokenizer=None, global_budget=256, decode_reserve=64,
-                pin_prefix=16, recent_keep=64, vault_recall=False, kv_quant=self.kv_quant, device=self.device,
+                pin_prefix=16, recent_keep=64, vault_recall=False, kv_quant=self.kv_quant,
+                csa_topk_tiles=self.csa_topk_tiles, device=self.device,
             )
             dummy = torch.tensor([[1, 2, 3, 4]], device=self.device, dtype=torch.long)
             pos0 = torch.arange(0, 4, device=self.device, dtype=torch.long).unsqueeze(0)
@@ -1387,7 +1564,7 @@ class Inkling2GraphEngine:
                 self._warmed_spec_vault_quant = self.kv_quant
             del vc, h_out, nxt, g_pos
             torch.cuda.synchronize()
-            self._warmed_vault_quant = self.kv_quant
+            self._warmed_vault_quant = vault_key
 
     @torch.no_grad()
     def _sample_next(
@@ -1521,11 +1698,14 @@ class Inkling2GraphEngine:
 
         mask_none = {"full_attention": None, "sliding_attention": None, "linear_attention": None}
         vault_info: Dict[str, object] = {}
-        prompt_ids_list = input_ids[0].cpu().tolist() if (use_vault or can_spec) else []
         reused_prefix_tokens = 0
-
         _kb = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_active_kan_bridge", None)
+        _eng = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_active_engram", None)
+        _eng_tbl = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_active_engram_table", None)
         _kb_base_scale = float(getattr(_kb, "runtime_scale", 0.0)) if _kb is not None else 0.0
+        _kb_think_only = bool(getattr(_kb, "gate_to_thinking_only", True)) if _kb is not None else True
+
+        prompt_ids_list = input_ids[0].cpu().tolist() if (use_vault or can_spec or (_eng is not None and _eng_tbl is not None)) else []
 
         def _set_kb_scale(val: float) -> None:
             if _kb is not None and hasattr(_kb, "set_live_scale"):
@@ -1543,6 +1723,7 @@ class Inkling2GraphEngine:
                 self.reuse_prefix
                 and self._live_vault_cache is not None
                 and self._live_vault_cache.kv_quant == self.kv_quant
+                and self._live_vault_cache.csa_topk_tiles == self.csa_topk_tiles
                 and len(self._live_token_ids) > 0
                 and prompt_len > len(self._live_token_ids)
                 and prompt_len <= self.vault_budget
@@ -1571,6 +1752,7 @@ class Inkling2GraphEngine:
                     pin_prefix=eff_pin,
                     vault_recall=self.vault_recall,
                     kv_quant=self.kv_quant,
+                    csa_topk_tiles=self.csa_topk_tiles,
                     device=self.device,
                     dtype=torch.bfloat16,
                 )
@@ -1614,7 +1796,17 @@ class Inkling2GraphEngine:
                 _VAULT_PREFILL_MODE[0] = False
             first_logits = self.model.logit_softcap(self.model.lm_head(last_h).float())[0, -1]
         else:
-            sc = StaticCache(config=self.model.config.text_config, max_cache_len=self.max_cache_len)
+            _vg = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_active_varloop_gate", None)
+            _vg_mode = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_varloop_mode", "p3")
+            if _vg is not None and _vg_mode not in ("p3", "p2_exit"):
+                _orig_np = int(self.model.config.text_config.loop_num_passes)
+                self.model.config.text_config.loop_num_passes = _orig_np + _vg.extra_passes
+                try:
+                    sc = StaticCache(config=self.model.config.text_config, max_cache_len=self.max_cache_len)
+                finally:
+                    self.model.config.text_config.loop_num_passes = _orig_np
+            else:
+                sc = StaticCache(config=self.model.config.text_config, max_cache_len=self.max_cache_len)
             _PREFILL_KV_LEN[0] = prompt_len
             try:
                 out = self.model(input_ids=input_ids, cache=sc, use_cache=True, logits_to_keep=1)
@@ -1634,6 +1826,7 @@ class Inkling2GraphEngine:
         tok0 = self._sample_next(first_logits, [], temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, gen)
         gen_ids = [tok0]
         if tok0 == self.eos_id:
+            self._last_gen_ids = list(gen_ids)
             self.last_stats = {
                 "finish_reason": "stop",
                 "prompt_tokens": prompt_len,
@@ -1651,7 +1844,7 @@ class Inkling2GraphEngine:
 
         in_thinking = tok0 == TOK_CONTENT_THINKING
         in_answer = tok0 == TOK_CONTENT_TEXT
-        _set_kb_scale(_kb_base_scale if in_thinking else 0.0)
+        _set_kb_scale(_kb_base_scale if (in_thinking or not _kb_think_only) else 0.0)
         think_tokens: List[int] = []
         answer_tokens: List[int] = []
         total_think_tokens = 0
@@ -1753,7 +1946,7 @@ class Inkling2GraphEngine:
                 in_thinking = False
                 in_tool_json = False
                 in_answer = True
-                _set_kb_scale(0.0)
+                _set_kb_scale(0.0 if _kb_think_only else _kb_base_scale)
                 _s_ans_ids.clear()
                 _s_ans_sent = 0
                 grace_left = -1
@@ -1827,11 +2020,17 @@ class Inkling2GraphEngine:
 
         cur_pos = prompt_len
         cur_tok = tok0
+        if _eng is not None and _eng_tbl is not None:
+            _eng_tbl.init_stream(prompt_ids_list)
+            _eng.update_stream_vec(_eng_tbl.lookup_step(cur_tok))
         g_inp = torch.tensor([[cur_tok]], device=self.device, dtype=torch.long)
         g_pos_ids = torch.tensor([[cur_pos]], device=self.device, dtype=torch.long)
         _GRAPH_POS[0] = g_pos_ids
 
-        g: Optional[torch.cuda.CUDAGraph] = torch.cuda.CUDAGraph()
+        _vg = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_active_varloop_gate", None)
+        _vg_mode = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_varloop_mode", "p3")
+        _vg_no_graph = (_vg is not None and _vg_mode in ("adaptive", "adaptive_234"))
+        g: Optional[torch.cuda.CUDAGraph] = None if _vg_no_graph else torch.cuda.CUDAGraph()
         g_t5: Optional[torch.cuda.CUDAGraph] = None
         g_com: Optional[torch.cuda.CUDAGraph] = None
         g_logits: Optional[torch.Tensor] = None
@@ -1846,15 +2045,16 @@ class Inkling2GraphEngine:
         t1_steps = 0
 
         try:
-            with torch.cuda.graph(g):
-                g_logits = self.model(
-                    input_ids=g_inp,
-                    attention_mask=mask_none,
-                    position_ids=g_pos_ids,
-                    cache=sc,
-                    use_cache=True,
-                    logits_to_keep=1,
-                ).logits[:, -1:]
+            if not _vg_no_graph:
+                with torch.cuda.graph(g):
+                    g_logits = self.model(
+                        input_ids=g_inp,
+                        attention_mask=mask_none,
+                        position_ids=g_pos_ids,
+                        cache=sc,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    ).logits[:, -1:]
 
             if can_spec:
                 hip_ext = get_hip_rdna4_ext()
@@ -1958,18 +2158,31 @@ class Inkling2GraphEngine:
                     g_pos_ids.fill_(cur_pos)
                     if use_vault:
                         sc.prepare_decode_step()
-                    g.replay()
+                    if g is not None:
+                        g.replay()
+                        _step_logits = g_logits[0, 0]
+                    else:
+                        _step_logits = self.model(
+                            input_ids=g_inp,
+                            attention_mask=mask_none,
+                            position_ids=g_pos_ids,
+                            cache=sc,
+                            use_cache=True,
+                            logits_to_keep=1,
+                        ).logits[0, 0]
                     t1_steps += 1
                     if forced_queue:
                         nxt = forced_queue.pop(0)
                     else:
                         nxt = self._sample_next(
-                            g_logits[0, 0], gen_ids, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, gen
+                            _step_logits, gen_ids, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, gen
                         )
                     stop_now = _handle_emitted_token(nxt)
                     cur_pos += 1
                     cur_tok = nxt
                     g_inp.fill_(cur_tok)
+                    if _eng is not None and _eng_tbl is not None:
+                        _eng.update_stream_vec(_eng_tbl.lookup_step(cur_tok))
                     if drafter is not None:
                         drafter.extend([cur_tok])
                     if stop_now:
@@ -2009,6 +2222,7 @@ class Inkling2GraphEngine:
                 gc.collect()
             torch.cuda.synchronize()
 
+        self._last_gen_ids = list(gen_ids)
         self.last_stats = {
             "finish_reason": finish_reason,
             "prompt_tokens": prompt_len,
@@ -2042,7 +2256,8 @@ def main() -> None:
     ap.add_argument("--vault", type=str, default="auto", choices=["auto", "on", "off"], help="VAULT O(1) 100K+ global KV eviction mode")
     ap.add_argument("--vault-budget", type=int, default=3584, help="Fixed GPU global KV slot budget for VAULT O(1) mode")
     ap.add_argument("--no-vault-recall", action="store_true", help="Strict zero-CPU-RAM O(1) VAULT mode (disables CPU segment recall archive)")
-    ap.add_argument("--kv-quant", type=str, default="int8", choices=["int8", "bf16"], help="KV cache precision for VAULT mode (int8=KV-8 2x smaller & up to 1.49x faster attn)")
+    ap.add_argument("--kv-quant", type=str, default="int8", choices=["int8", "bf16", "fp4"], help="KV cache precision for VAULT mode (int8=2x smaller, fp4=3.2x smaller E2M1)")
+    ap.add_argument("--csa-topk-tiles", type=int, default=0, help="CSA2 cross-layer top-K 64-token tiles for follower global layers (0=disabled)")
     ap.add_argument("--reuse-prefix", action="store_true", help="Reuse live KV prefix across monotonic multi-turn chat/agent turns")
     ap.add_argument("--reasoning-effort", type=str, default="low", help="none|minimal|low|medium|high|xhigh|max or float [0.0, 0.99]")
     ap.add_argument("--temperature", type=float, default=1.0, help="Official Inkling-2 default: 1.0 (avoid <0.6 to prevent reasoning loops)")
@@ -2089,6 +2304,7 @@ def main() -> None:
         vault_budget=args.vault_budget,
         vault_recall=not args.no_vault_recall,
         kv_quant=args.kv_quant,
+        csa_topk_tiles=args.csa_topk_tiles,
         reuse_prefix=args.reuse_prefix or args.interactive,
         speculative=not args.no_speculative,
         hip_kernels=not args.no_hip_kernels,

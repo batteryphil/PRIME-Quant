@@ -1,0 +1,142 @@
+{
+  "model": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+  "runs": {
+    "base_p3": {
+      "wt2_ppl": 7.5607,
+      "combined_62": "48/62",
+      "combined_acc": 0.7742,
+      "suite_a": {
+        "code_trace": "12/20",
+        "gsm8k": "10/10",
+        "total": "22/30",
+        "total_acc": 0.7333,
+        "avg_tok_s": 87.1
+      },
+      "suite_b_eval32": {
+        "correct": 26,
+        "total": 32,
+        "acc": 0.8125,
+        "by_category": {
+          "math_mod": "8/8",
+          "logic_trap": "8/8",
+          "code_trace": "2/8",
+          "code_write": "8/8"
+        },
+        "avg_tok_s": 87.51
+      },
+      "tool_calls": 0,
+      "elapsed_min": 6.02
+    },
+    "track_a_steermoe_als": {
+      "wt2_ppl": 7.56,
+      "combined_62": "48/62",
+      "combined_acc": 0.7742,
+      "suite_a": {
+        "code_trace": "12/20",
+        "gsm8k": "10/10",
+        "total": "22/30",
+        "total_acc": 0.7333,
+        "avg_tok_s": 87.2
+      },
+      "suite_b_eval32": {
+        "correct": 26,
+        "total": 32,
+        "acc": 0.8125,
+        "by_category": {
+          "math_mod": "8/8",
+          "logic_trap": "8/8",
+          "code_trace": "2/8",
+          "code_write": "8/8"
+        },
+        "avg_tok_s": 87.45
+      },
+      "tool_calls": 0,
+      "elapsed_min": 5.85,
+      "config": {
+        "alpha_moe": 0.0,
+        "alpha_als": 0.25,
+        "dev_ok": 13,
+        "wt2_ppl": 7.56
+      }
+    },
+    "track_b_router_msg": {
+      "wt2_ppl": 7.5966,
+      "combined_62": "49/62",
+      "combined_acc": 0.7903,
+      "suite_a": {
+        "code_trace": "13/20",
+        "gsm8k": "10/10",
+        "total": "23/30",
+        "total_acc": 0.7667,
+        "avg_tok_s": 87.18
+      },
+      "suite_b_eval32": {
+        "correct": 26,
+        "total": 32,
+        "acc": 0.8125,
+        "by_category": {
+          "math_mod": "8/8",
+          "logic_trap": "8/8",
+          "code_trace": "2/8",
+          "code_write": "8/8"
+        },
+        "avg_tok_s": 87.51
+      },
+      "tool_calls": 0,
+      "elapsed_min": 5.89
+    },
+    "track_c_tir": {
+      "wt2_ppl": 7.5607,
+      "combined_62": "57/62",
+      "combined_acc": 0.9194,
+      "suite_a": {
+        "code_trace": "20/20",
+        "gsm8k": "10/10",
+        "total": "30/30",
+        "total_acc": 1.0,
+        "avg_tok_s": 86.78
+      },
+      "suite_b_eval32": {
+        "correct": 27,
+        "total": 32,
+        "acc": 0.8438,
+        "by_category": {
+          "math_mod": "7/8",
+          "logic_trap": "8/8",
+          "code_trace": "5/8",
+          "code_write": "7/8"
+        },
+        "avg_tok_s": 86.83
+      },
+      "tool_calls": 28,
+      "elapsed_min": 7.53
+    },
+    "combined_winner": {
+      "wt2_ppl": 7.5966,
+      "combined_62": "57/62",
+      "combined_acc": 0.9194,
+      "suite_a": {
+        "code_trace": "20/20",
+        "gsm8k": "10/10",
+        "total": "30/30",
+        "total_acc": 1.0,
+        "avg_tok_s": 86.75
+      },
+      "suite_b_eval32": {
+        "correct": 27,
+        "total": 32,
+        "acc": 0.8438,
+        "by_category": {
+          "math_mod": "6/8",
+          "logic_trap": "8/8",
+          "code_trace": "5/8",
+          "code_write": "8/8"
+        },
+        "avg_tok_s": 86.91
+      },
+      "tool_calls": 28,
+      "elapsed_min": 7.78,
+      "native_backbone": "track_b_router_msg"
+    }
+  }
+}

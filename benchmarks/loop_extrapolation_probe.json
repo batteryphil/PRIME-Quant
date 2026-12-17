@@ -1,0 +1,95 @@
+{
+  "model": "/data/prime_quant_models/inkling2_mini_p3_loop12.safetensors",
+  "part_a_passes_1_to_6": {
+    "1": {
+      "wikitext2_ppl": 20.1563,
+      "mean_entropy": 3.3023,
+      "h_norm": 209.16,
+      "cos_prev": null,
+      "rel_delta": null,
+      "top1_agree_vs_p3": 0.567
+    },
+    "2": {
+      "wikitext2_ppl": 14.4311,
+      "mean_entropy": 2.9361,
+      "h_norm": 214.63,
+      "cos_prev": 0.92776,
+      "rel_delta": 0.40895,
+      "top1_agree_vs_p3": 0.6871
+    },
+    "3": {
+      "wikitext2_ppl": 8.4711,
+      "mean_entropy": 2.1757,
+      "h_norm": 203.12,
+      "cos_prev": 0.22826,
+      "rel_delta": 1.22134,
+      "top1_agree_vs_p3": 1.0
+    },
+    "4": {
+      "wikitext2_ppl": 12.8511,
+      "mean_entropy": 2.9486,
+      "h_norm": 170.69,
+      "cos_prev": 0.40763,
+      "rel_delta": 1.01413,
+      "top1_agree_vs_p3": 0.7364
+    },
+    "5": {
+      "wikitext2_ppl": 10.9357,
+      "mean_entropy": 2.5425,
+      "h_norm": 188.94,
+      "cos_prev": 0.89517,
+      "rel_delta": 0.50838,
+      "top1_agree_vs_p3": 0.7727
+    },
+    "6": {
+      "wikitext2_ppl": 9.1509,
+      "mean_entropy": 2.2399,
+      "h_norm": 181.97,
+      "cos_prev": 0.50132,
+      "rel_delta": 0.96985,
+      "top1_agree_vs_p3": 0.8738
+    }
+  },
+  "part_b_generation": {
+    "2": {
+      "skipped": false,
+      "code_trace_6": "1/6",
+      "gsm8k_6": "0/6",
+      "total_12": "1/12",
+      "total_acc": 0.0833,
+      "avg_tok_s": 117.69
+    },
+    "3": {
+      "skipped": false,
+      "code_trace_6": "3/6",
+      "gsm8k_6": "6/6",
+      "total_12": "9/12",
+      "total_acc": 0.75,
+      "avg_tok_s": 87.35
+    },
+    "4": {
+      "skipped": false,
+      "code_trace_6": "0/6",
+      "gsm8k_6": "0/6",
+      "total_12": "0/12",
+      "total_acc": 0.0,
+      "avg_tok_s": 68.68
+    },
+    "5": {
+      "skipped": false,
+      "code_trace_6": "1/6",
+      "gsm8k_6": "1/6",
+      "total_12": "2/12",
+      "total_acc": 0.1667,
+      "avg_tok_s": 56.9
+    },
+    "6": {
+      "skipped": false,
+      "code_trace_6": "0/6",
+      "gsm8k_6": "6/6",
+      "total_12": "6/12",
+      "total_acc": 0.5,
+      "avg_tok_s": 48.67
+    }
+  }
+}

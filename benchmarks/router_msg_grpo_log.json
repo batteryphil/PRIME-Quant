@@ -1,0 +1,117 @@
+{
+  "n_trainable": 3651840,
+  "updates": 4,
+  "mixed_batches": 4,
+  "dev_tot": 18,
+  "dev_base": 13,
+  "dev_final": 12,
+  "wt2_base": 7.5607,
+  "wt2_final": 7.5959,
+  "logs": [
+    {
+      "upd": 1,
+      "task": "gld_med_0",
+      "cat": "code_trace",
+      "ok": 1,
+      "G": 6,
+      "pg_loss": 0.0056,
+      "kl": 0.0,
+      "mean_delta_norm": 0.1155
+    },
+    {
+      "upd": 2,
+      "task": "gld_gsm_1500",
+      "cat": "math_gsm",
+      "ok": 5,
+      "G": 6,
+      "pg_loss": 0.0052,
+      "kl": 0.002,
+      "mean_delta_norm": 0.1712
+    },
+    {
+      "upd": 3,
+      "task": "train_logic_0",
+      "cat": "logic_trap",
+      "ok": 5,
+      "G": 6,
+      "pg_loss": -0.0332,
+      "kl": 0.0026,
+      "mean_delta_norm": 0.2177
+    },
+    {
+      "task": "train_math_0",
+      "cat": "math_mod",
+      "ok": 6,
+      "G": 6,
+      "skipped": true
+    },
+    {
+      "task": "gld_hard_trace_0",
+      "cat": "code_trace",
+      "ok": 0,
+      "G": 6,
+      "skipped": true
+    },
+    {
+      "task": "gld_med_1",
+      "cat": "code_trace",
+      "ok": 6,
+      "G": 6,
+      "skipped": true
+    },
+    {
+      "task": "gld_gsm_1501",
+      "cat": "math_gsm",
+      "ok": 6,
+      "G": 6,
+      "skipped": true
+    },
+    {
+      "task": "train_logic_1",
+      "cat": "logic_trap",
+      "ok": 6,
+      "G": 6,
+      "skipped": true
+    },
+    {
+      "task": "train_math_1",
+      "cat": "math_mod",
+      "ok": 6,
+      "G": 6,
+      "skipped": true
+    },
+    {
+      "task": "gld_hard_trace_1",
+      "cat": "code_trace",
+      "ok": 0,
+      "G": 6,
+      "skipped": true
+    },
+    {
+      "task": "gld_med_2",
+      "cat": "code_trace",
+      "ok": 6,
+      "G": 6,
+      "skipped": true
+    },
+    {
+      "task": "gld_gsm_1502",
+      "cat": "math_gsm",
+      "ok": 6,
+      "G": 6,
+      "skipped": true
+    },
+    {
+      "upd": 4,
+      "task": "train_logic_2",
+      "cat": "logic_trap",
+      "ok": 2,
+      "G": 6,
+      "pg_loss": -0.0206,
+      "kl": 0.0038,
+      "mean_delta_norm": 0.2583
+    }
+  ],
+  "out_pt": "/data/prime_quant_models/inkling2_router_msg_grpo.pt",
+  "wall_sec": 708.89
+}

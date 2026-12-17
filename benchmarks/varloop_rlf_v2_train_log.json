@@ -1,0 +1,101 @@
+{
+  "kept_stage": "stage2",
+  "alpha0": 0.022222405299544334,
+  "stage1_history": [],
+  "stage1_wt_cal": {
+    "ppl_p2": 9.333707809448242,
+    "ppl_p3": 7.560694694519043,
+    "ppl_p4": 7.416640758514404,
+    "p2_halt_low_ent": 0.3774148225784302,
+    "p2_halt_high_ent": 0.0909971222281456,
+    "p3_halt_low_ent": 0.4692215919494629,
+    "p3_halt_high_ent": 0.049760084599256516,
+    "suggested_tau_p2": 0.8274,
+    "suggested_halt_threshold": 0.2595
+  },
+  "stage2_wt_cal": {
+    "ppl_p2": 9.333707809448242,
+    "ppl_p3": 7.560694694519043,
+    "ppl_p4": 7.396162509918213,
+    "p2_halt_low_ent": 0.3774148225784302,
+    "p2_halt_high_ent": 0.0909971222281456,
+    "p3_halt_low_ent": 0.4692215919494629,
+    "p3_halt_high_ent": 0.049760084599256516,
+    "suggested_tau_p2": 0.8274,
+    "suggested_halt_threshold": 0.2595
+  },
+  "final_wt_cal": {
+    "ppl_p2": 9.333707809448242,
+    "ppl_p3": 7.560694694519043,
+    "ppl_p4": 7.396162509918213,
+    "p2_halt_low_ent": 0.3774148225784302,
+    "p2_halt_high_ent": 0.0909971222281456,
+    "p3_halt_low_ent": 0.4692215919494629,
+    "p3_halt_high_ent": 0.049760084599256516,
+    "suggested_tau_p2": 0.8274,
+    "suggested_halt_threshold": 0.2595
+  },
+  "dev": {
+    "total": 18,
+    "p3": 10,
+    "p2_s1": 2,
+    "p4_s1": 10,
+    "p2_s2": 2,
+    "p4_s2": 10
+  },
+  "grpo": {
+    "hard_tasks_found": 12,
+    "updates": 2,
+    "mixed_rollout_batches": 2,
+    "logs": [
+      {
+        "round": 0,
+        "task": "grpo_trace_trace_1",
+        "ok": 0,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "round": 0,
+        "task": "grpo_logic_logic_2",
+        "ok": 3,
+        "G": 6,
+        "pg_loss": -0.0305,
+        "kl4": 0.0594,
+        "alpha0": 0.023
+      },
+      {
+        "round": 0,
+        "task": "grpo_trace_trace_3",
+        "ok": 0,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "round": 0,
+        "task": "grpo_trace_trace_4",
+        "ok": 0,
+        "G": 6,
+        "skipped": true
+      },
+      {
+        "round": 0,
+        "task": "grpo_trace_trace_6",
+        "ok": 2,
+        "G": 6,
+        "pg_loss": -0.0008,
+        "kl4": 0.0378,
+        "alpha0": 0.02222
+      },
+      {
+        "round": 0,
+        "task": "grpo_trace_trace_7",
+        "ok": 0,
+        "G": 6,
+        "skipped": true
+      }
+    ]
+  },
+  "total_wall_sec": 1048.19,
+  "gate_path": "/data/prime_quant_models/inkling2_varloop_rlf_v2.pt"
+}

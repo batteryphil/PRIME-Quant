@@ -284,3 +284,25 @@ TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python portable_nanbeige43/run_nanbeig
 TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python portable_nanbeige43/run_nanbeige_prime.py --kan-mode on --think -p "Solve..."
 TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 python portable_nanbeige43/run_nanbeige_prime.py --vault-budget 2048 --serve --port 8080
 ```
+
+---
+
+### 8. `InklingSmartEngine` + Mid-Thought TIR Daily Driver (`91.94%` Unseen Accuracy)
+
+`prime-quant/inkling-2-mini` (`inkling2_mini_p3_loop12.safetensors`, served via [`pipelines/prime_quant_server.py`](pipelines/prime_quant_server.py) on `127.0.0.1:8088`) now routes coding, stateful Python tracing, math, and multi-constraint logic prompts automatically through [`InklingSmartEngine`](pipelines/inkling_smart_engine.py) + [`InterleavedTIRRunner`](pipelines/inkling_tir.py) while keeping casual chat, long file summarization (`>2400` chars), JSON extraction, and `smart_mode="off"` on the zero-overhead single-pass path (`~85–87 tok/s` HIP graph).
+
+Verified head-to-head on **62 strictly unseen tasks** (`20` `code_trace` `seed=202612` + `10` `GSM8K test` + `32` `eval32` across `math_mod`, `logic_trap`, `code_trace`, `code_write`) and **10 WikiText-2 validation passages** on **RX 9060 XT (`benchmarks/intelligence_campaign_results.json`)**:
+
+| Mode / Architecture | Combined (`62`) | Suite A (`30`) | Suite B (`eval32`) | WT2 PPL | Speed (`tok/s`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`base_p3`** (native 3-pass HIP graph) | `48/62` (`77.42%`) | `22/30` (`12/20` + `10/10`) | `26/32` (`81.25%`) | `7.5607` | `87.10–87.51` |
+| **`track_a_steermoe_als`** (`ALS alpha=0.25`) | `48/62` (`77.42%`) | `22/30` (`12/20` + `10/10`) | `26/32` (`81.25%`) | **`7.5600`** | **`87.20–87.45`** |
+| **`track_b_router_msg`** (native core GRPO) | `49/62` (`79.03%`) | `23/30` (`13/20` + `10/10`) | `26/32` (`81.25%`) | `7.5966` | `87.18–87.51` |
+| **`track_c_tir`** (`base_p3` + mid-thought Python) | **`57/62` (`91.94%`)** | **`30/30` (`100.0%`)** | **`27/32` (`84.38%`)** | `7.5607` | `86.78–86.83` |
+| **`combined_winner`** (`track_b` + `TIR`) | **`57/62` (`91.94%`)** | **`30/30` (`100.0%`)** | **`27/32` (`84.38%`)** | `7.5966` | `86.75–86.91` |
+
+```bash
+# Live daily driver (`prime-quant/inkling-2-mini` auto-routes trace/math/code through Smart+TIR; pass smart_mode="off" for raw single-pass)
+systemctl --user restart prime-quant-server.service
+python benchmarks/bench_intelligence_campaign.py
+```

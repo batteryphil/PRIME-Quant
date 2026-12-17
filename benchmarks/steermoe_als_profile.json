@@ -1,0 +1,69 @@
+{
+  "profile_path": "/data/prime_quant_models/inkling2_steermoe_als.pt",
+  "paired_tasks": 2,
+  "wins": 4,
+  "fails": 3,
+  "cat_paired": {
+    "code_trace": 1,
+    "logic_trap": 1
+  },
+  "top_k_experts": 16,
+  "best_cfg": {
+    "alpha_moe": 0.0,
+    "alpha_als": 0.25,
+    "dev_ok": 13,
+    "wt2_ppl": 7.56
+  },
+  "sweep": [
+    {
+      "alpha_moe": 0.0,
+      "alpha_als": 0.0,
+      "dev_ok": 13,
+      "dev_tot": 18,
+      "wt2_ppl": 7.5607
+    },
+    {
+      "alpha_moe": 0.08,
+      "alpha_als": 0.0,
+      "dev_ok": 10,
+      "dev_tot": 18,
+      "wt2_ppl": 7.7023
+    },
+    {
+      "alpha_moe": 0.18,
+      "alpha_als": 0.0,
+      "dev_ok": 12,
+      "dev_tot": 18,
+      "wt2_ppl": 8.4111
+    },
+    {
+      "alpha_moe": 0.35,
+      "alpha_als": 0.0,
+      "dev_ok": 10,
+      "dev_tot": 18,
+      "wt2_ppl": 11.2698
+    },
+    {
+      "alpha_moe": 0.0,
+      "alpha_als": 0.25,
+      "dev_ok": 13,
+      "dev_tot": 18,
+      "wt2_ppl": 7.56
+    },
+    {
+      "alpha_moe": 0.18,
+      "alpha_als": 0.25,
+      "dev_ok": 13,
+      "dev_tot": 18,
+      "wt2_ppl": 8.4139
+    },
+    {
+      "alpha_moe": 0.18,
+      "alpha_als": 0.45,
+      "dev_ok": 13,
+      "dev_tot": 18,
+      "wt2_ppl": 8.4145
+    }
+  ],
+  "wall_sec": 991.0
+}

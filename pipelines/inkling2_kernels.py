@@ -732,10 +732,10 @@ def _inkling2_qkv_prep_sliding_kernel(
     q_out_ptr,      # [24, 128] bf16
     rel_out_ptr,    # [24, 16] bf16
     sinks_out_ptr,  # [24] bf16
-    k_cache_ptr,    # [8, L, 128] bf16 or int8
-    v_cache_ptr,    # [8, L, 128] bf16 or int8
-    k_s_ptr,        # [8, L] fp16 (used when KV_INT8=True)
-    v_s_ptr,        # [8, L] fp16 (used when KV_INT8=True)
+    k_cache_ptr,    # [8, L, 128] bf16/int8 OR [8, L, 64] uint8 (FP4)
+    v_cache_ptr,    # [8, L, 128] bf16/int8 OR [8, L, 64] uint8 (FP4)
+    k_s_ptr,        # [8, L] fp16 (INT8) OR [8, L, 8] fp16 (FP4)
+    v_s_ptr,        # [8, L] fp16 (INT8) OR [8, L, 8] fp16 (FP4)
     cur_pos_ptr,    # [1] int64
     L,
     H_in,
@@ -743,6 +743,7 @@ def _inkling2_qkv_prep_sliding_kernel(
     rel_thr,
     v_eps,
     KV_INT8: tl.constexpr,
+    KV_FP4: tl.constexpr,
     INV_SQRT5: tl.constexpr,
     SLIDING_MASK: tl.constexpr,
     D: tl.constexpr,
@@ -798,7 +799,30 @@ def _inkling2_qkv_prep_sliding_kernel(
         pos = tl.load(cur_pos_ptr).to(tl.int64)
         slot = pos & SLIDING_MASK
         kv_val = conv * sc
-        if KV_INT8:
+        if KV_FP4:
+            xg = tl.reshape(kv_val, (8, 16))
+            kv_s16 = tl.maximum(tl.max(tl.abs(xg), axis=1) / 6.0, 1.0e-8).to(tl.float16)
+            g8 = tl.arange(0, 8)
+            tl.store(k_s_ptr + (kv_h * L + slot) * 8 + g8, kv_s16)
+            xn = xg / kv_s16.to(tl.float32)[:, None]
+            xlo, xhi = tl.split(tl.reshape(xn, (64, 2)))
+            axl = tl.abs(xlo)
+            magl = (
+                (axl >= 0.25).to(tl.int32) + (axl >= 0.75).to(tl.int32) + (axl >= 1.25).to(tl.int32)
+                + (axl >= 1.75).to(tl.int32) + (axl >= 2.50).to(tl.int32) + (axl >= 3.50).to(tl.int32)
+                + (axl >= 5.00).to(tl.int32)
+            )
+            ql = magl | tl.where(xlo < 0.0, 8, 0)
+            axh = tl.abs(xhi)
+            magh = (
+                (axh >= 0.25).to(tl.int32) + (axh >= 0.75).to(tl.int32) + (axh >= 1.25).to(tl.int32)
+                + (axh >= 1.75).to(tl.int32) + (axh >= 2.50).to(tl.int32) + (axh >= 3.50).to(tl.int32)
+                + (axh >= 5.00).to(tl.int32)
+            )
+            qh = magh | tl.where(xhi < 0.0, 8, 0)
+            d64 = tl.arange(0, 64)
+            tl.store(k_cache_ptr + (kv_h * L + slot) * 64 + d64, (ql | (qh << 4)).to(tl.uint8))
+        elif KV_INT8:
             kv_s16 = tl.maximum(tl.max(tl.abs(kv_val), axis=0) / 127.0, 1.0e-8).to(tl.float16)
             kv_q = tl.minimum(tl.maximum(tl.floor(kv_val / kv_s16.to(tl.float32) + 0.5), -127.0), 127.0).to(tl.int8)
             tl.store(k_cache_ptr + (kv_h * L + slot) * D + d, kv_q)
@@ -828,7 +852,30 @@ def _inkling2_qkv_prep_sliding_kernel(
         pos = tl.load(cur_pos_ptr).to(tl.int64)
         slot = pos & SLIDING_MASK
         kv_val = conv * inv_r
-        if KV_INT8:
+        if KV_FP4:
+            xg = tl.reshape(kv_val, (8, 16))
+            kv_s16 = tl.maximum(tl.max(tl.abs(xg), axis=1) / 6.0, 1.0e-8).to(tl.float16)
+            g8 = tl.arange(0, 8)
+            tl.store(v_s_ptr + (kv_h * L + slot) * 8 + g8, kv_s16)
+            xn = xg / kv_s16.to(tl.float32)[:, None]
+            xlo, xhi = tl.split(tl.reshape(xn, (64, 2)))
+            axl = tl.abs(xlo)
+            magl = (
+                (axl >= 0.25).to(tl.int32) + (axl >= 0.75).to(tl.int32) + (axl >= 1.25).to(tl.int32)
+                + (axl >= 1.75).to(tl.int32) + (axl >= 2.50).to(tl.int32) + (axl >= 3.50).to(tl.int32)
+                + (axl >= 5.00).to(tl.int32)
+            )
+            ql = magl | tl.where(xlo < 0.0, 8, 0)
+            axh = tl.abs(xhi)
+            magh = (
+                (axh >= 0.25).to(tl.int32) + (axh >= 0.75).to(tl.int32) + (axh >= 1.25).to(tl.int32)
+                + (axh >= 1.75).to(tl.int32) + (axh >= 2.50).to(tl.int32) + (axh >= 3.50).to(tl.int32)
+                + (axh >= 5.00).to(tl.int32)
+            )
+            qh = magh | tl.where(xhi < 0.0, 8, 0)
+            d64 = tl.arange(0, 64)
+            tl.store(v_cache_ptr + (kv_h * L + slot) * 64 + d64, (ql | (qh << 4)).to(tl.uint8))
+        elif KV_INT8:
             kv_s16 = tl.maximum(tl.max(tl.abs(kv_val), axis=0) / 127.0, 1.0e-8).to(tl.float16)
             kv_q = tl.minimum(tl.maximum(tl.floor(kv_val / kv_s16.to(tl.float32) + 0.5), -127.0), 127.0).to(tl.int8)
             tl.store(v_cache_ptr + (kv_h * L + slot) * D + d, kv_q)
@@ -885,6 +932,7 @@ def _inkling2_qkv_prep_full_kernel(
     log_alpha,
     log_n_floor,
     KV_INT8: tl.constexpr,
+    KV_FP4: tl.constexpr,
     USE_VAULT_SLOT: tl.constexpr,
     D: tl.constexpr,
     D_REL: tl.constexpr,
@@ -966,7 +1014,30 @@ def _inkling2_qkv_prep_full_kernel(
         n = tl.sqrt(tl.sum(conv * conv, axis=0))
         sc = tl.minimum(q_thr / (n + 1.0e-6), 1.0)
         kv_val = conv * sc
-        if KV_INT8:
+        if KV_FP4:
+            xg = tl.reshape(kv_val, (8, 16))
+            kv_s16 = tl.maximum(tl.max(tl.abs(xg), axis=1) / 6.0, 1.0e-8).to(tl.float16)
+            g8 = tl.arange(0, 8)
+            tl.store(k_s_ptr + (kv_h * L + slot) * 8 + g8, kv_s16)
+            xn = xg / kv_s16.to(tl.float32)[:, None]
+            xlo, xhi = tl.split(tl.reshape(xn, (64, 2)))
+            axl = tl.abs(xlo)
+            magl = (
+                (axl >= 0.25).to(tl.int32) + (axl >= 0.75).to(tl.int32) + (axl >= 1.25).to(tl.int32)
+                + (axl >= 1.75).to(tl.int32) + (axl >= 2.50).to(tl.int32) + (axl >= 3.50).to(tl.int32)
+                + (axl >= 5.00).to(tl.int32)
+            )
+            ql = magl | tl.where(xlo < 0.0, 8, 0)
+            axh = tl.abs(xhi)
+            magh = (
+                (axh >= 0.25).to(tl.int32) + (axh >= 0.75).to(tl.int32) + (axh >= 1.25).to(tl.int32)
+                + (axh >= 1.75).to(tl.int32) + (axh >= 2.50).to(tl.int32) + (axh >= 3.50).to(tl.int32)
+                + (axh >= 5.00).to(tl.int32)
+            )
+            qh = magh | tl.where(xhi < 0.0, 8, 0)
+            d64 = tl.arange(0, 64)
+            tl.store(k_cache_ptr + (kv_h * L + slot) * 64 + d64, (ql | (qh << 4)).to(tl.uint8))
+        elif KV_INT8:
             kv_s16 = tl.maximum(tl.max(tl.abs(kv_val), axis=0) / 127.0, 1.0e-8).to(tl.float16)
             kv_q = tl.minimum(tl.maximum(tl.floor(kv_val / kv_s16.to(tl.float32) + 0.5), -127.0), 127.0).to(tl.int8)
             tl.store(k_cache_ptr + (kv_h * L + slot) * D + d, kv_q)
@@ -1018,7 +1089,30 @@ def _inkling2_qkv_prep_full_kernel(
         conv = ((s3 * w0 + s2 * w1 + s1 * w2 + s0 * w3 + x_f) * (1.0 / 3.0)).to(tl.bfloat16).to(tl.float32)
         inv_r = tl.rsqrt(tl.sum(conv * conv, axis=0) / D + v_eps)
         kv_val = conv * inv_r
-        if KV_INT8:
+        if KV_FP4:
+            xg = tl.reshape(kv_val, (8, 16))
+            kv_s16 = tl.maximum(tl.max(tl.abs(xg), axis=1) / 6.0, 1.0e-8).to(tl.float16)
+            g8 = tl.arange(0, 8)
+            tl.store(v_s_ptr + (kv_h * L + slot) * 8 + g8, kv_s16)
+            xn = xg / kv_s16.to(tl.float32)[:, None]
+            xlo, xhi = tl.split(tl.reshape(xn, (64, 2)))
+            axl = tl.abs(xlo)
+            magl = (
+                (axl >= 0.25).to(tl.int32) + (axl >= 0.75).to(tl.int32) + (axl >= 1.25).to(tl.int32)
+                + (axl >= 1.75).to(tl.int32) + (axl >= 2.50).to(tl.int32) + (axl >= 3.50).to(tl.int32)
+                + (axl >= 5.00).to(tl.int32)
+            )
+            ql = magl | tl.where(xlo < 0.0, 8, 0)
+            axh = tl.abs(xhi)
+            magh = (
+                (axh >= 0.25).to(tl.int32) + (axh >= 0.75).to(tl.int32) + (axh >= 1.25).to(tl.int32)
+                + (axh >= 1.75).to(tl.int32) + (axh >= 2.50).to(tl.int32) + (axh >= 3.50).to(tl.int32)
+                + (axh >= 5.00).to(tl.int32)
+            )
+            qh = magh | tl.where(xhi < 0.0, 8, 0)
+            d64 = tl.arange(0, 64)
+            tl.store(v_cache_ptr + (kv_h * L + slot) * 64 + d64, (ql | (qh << 4)).to(tl.uint8))
+        elif KV_INT8:
             kv_s16 = tl.maximum(tl.max(tl.abs(kv_val), axis=0) / 127.0, 1.0e-8).to(tl.float16)
             kv_q = tl.minimum(tl.maximum(tl.floor(kv_val / kv_s16.to(tl.float32) + 0.5), -127.0), 127.0).to(tl.int8)
             tl.store(v_cache_ptr + (kv_h * L + slot) * D + d, kv_q)
@@ -1042,10 +1136,10 @@ def _inkling2_qkv_prep_full_kernel(
 @triton.jit
 def _inkling2_gqa_splitkv_stage1(
     q_ptr,          # [24, D] bf16
-    k_cache_ptr,    # [8, L, D] bf16 or int8
-    v_cache_ptr,    # [8, L, D] bf16 or int8
-    k_s_ptr,        # [8, L] fp16 (used when KV_INT8=True)
-    v_s_ptr,        # [8, L] fp16 (used when KV_INT8=True)
+    k_cache_ptr,    # [8, L, D] bf16/int8 OR [8, L, D//2] uint8 (FP4)
+    v_cache_ptr,    # [8, L, D] bf16/int8 OR [8, L, D//2] uint8 (FP4)
+    k_s_ptr,        # [8, L] fp16 (INT8) OR [8, L, D//16] fp16 (FP4)
+    v_s_ptr,        # [8, L] fp16 (INT8) OR [8, L, D//16] fp16 (FP4)
     rel_s_ptr,      # [24, D_REL] bf16
     rel_p_ptr,      # [D_REL, REL_EXTENT] bf16
     sinks_ptr,      # [24] bf16
@@ -1053,15 +1147,21 @@ def _inkling2_gqa_splitkv_stage1(
     n_valid_ptr,    # [1] int32 (used when USE_SLOT_POS=True)
     slot_pos_ptr,   # [L] int32 (used when USE_SLOT_POS=True)
     vault_bias_ptr, # [L] fp32 (optional sparse 1-head-per-group VAULT shingle resonance bias)
+    tile_max_ptr,   # [MAX_TILES] int32 sortable float bits (used when RECORD_TILE_MAX=True)
+    csa_tiles_ptr,  # [MAX_TILES] int32 active tile IDs (used when USE_CSA_TILES=True)
+    csa_n_tiles_ptr,# [1] int32 number of active tiles (used when USE_CSA_TILES=True)
     part_out_ptr,   # [24, NUM_SPLITS, D] fp32
     part_m_ptr,     # [24, NUM_SPLITS] fp32
     part_l_ptr,     # [24, NUM_SPLITS] fp32
     L,
     scaling,
     KV_INT8: tl.constexpr,
+    KV_FP4: tl.constexpr,
     IS_SLIDING: tl.constexpr,
     USE_SLOT_POS: tl.constexpr,
     HAS_VAULT_BIAS: tl.constexpr,
+    RECORD_TILE_MAX: tl.constexpr,
+    USE_CSA_TILES: tl.constexpr,
     SLIDING_WIN: tl.constexpr,
     REL_EXTENT: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
@@ -1069,18 +1169,28 @@ def _inkling2_gqa_splitkv_stage1(
     D_REL: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """320 GB/s GQA-grouped (3 Q heads share 1 KV load) Split-KV attention with BF16 or 1.49x faster INT8 KV + VAULT O(1)."""
+    """320 GB/s GQA-grouped Split-KV attention with BF16, INT8, or FP4 E2M1 KV + CSA2 cross-layer tile reuse + VAULT O(1)."""
     kv_h = tl.program_id(0)
     sp = tl.program_id(1)
     d = tl.arange(0, D)
+    d64 = tl.arange(0, D // 2)
+    g_idx = d64 // 8
     r_idx = tl.arange(0, D_REL)
 
     h0 = kv_h * 3
     h1 = h0 + 1
     h2 = h0 + 2
-    q0 = tl.load(q_ptr + h0.to(tl.int64) * D + d).to(tl.float32) * scaling
-    q1 = tl.load(q_ptr + h1.to(tl.int64) * D + d).to(tl.float32) * scaling
-    q2 = tl.load(q_ptr + h2.to(tl.int64) * D + d).to(tl.float32) * scaling
+    if KV_FP4:
+        q0_lo = tl.load(q_ptr + h0.to(tl.int64) * D + d64 * 2).to(tl.float32) * scaling
+        q0_hi = tl.load(q_ptr + h0.to(tl.int64) * D + d64 * 2 + 1).to(tl.float32) * scaling
+        q1_lo = tl.load(q_ptr + h1.to(tl.int64) * D + d64 * 2).to(tl.float32) * scaling
+        q1_hi = tl.load(q_ptr + h1.to(tl.int64) * D + d64 * 2 + 1).to(tl.float32) * scaling
+        q2_lo = tl.load(q_ptr + h2.to(tl.int64) * D + d64 * 2).to(tl.float32) * scaling
+        q2_hi = tl.load(q_ptr + h2.to(tl.int64) * D + d64 * 2 + 1).to(tl.float32) * scaling
+    else:
+        q0 = tl.load(q_ptr + h0.to(tl.int64) * D + d).to(tl.float32) * scaling
+        q1 = tl.load(q_ptr + h1.to(tl.int64) * D + d).to(tl.float32) * scaling
+        q2 = tl.load(q_ptr + h2.to(tl.int64) * D + d).to(tl.float32) * scaling
 
     rs0 = tl.load(rel_s_ptr + h0.to(tl.int64) * D_REL + r_idx).to(tl.float32)
     rs1 = tl.load(rel_s_ptr + h1.to(tl.int64) * D_REL + r_idx).to(tl.float32)
@@ -1092,7 +1202,10 @@ def _inkling2_gqa_splitkv_stage1(
     else:
         n_valid = tl.minimum(cur_pos + 1, SLIDING_WIN) if IS_SLIDING else (cur_pos + 1)
 
-    n_tiles = (n_valid + BLOCK_N - 1) // BLOCK_N
+    if USE_CSA_TILES:
+        n_tiles = tl.load(csa_n_tiles_ptr).to(tl.int32)
+    else:
+        n_tiles = (n_valid + BLOCK_N - 1) // BLOCK_N
     tiles_per_sp = (n_tiles + NUM_SPLITS - 1) // NUM_SPLITS
     t_start = sp * tiles_per_sp
     t_end = tl.minimum(t_start + tiles_per_sp, n_tiles)
@@ -1106,21 +1219,43 @@ def _inkling2_gqa_splitkv_stage1(
         m1 = -1.0e9; l1 = 0.0
         m2 = -1.0e9; l2 = 0.0
 
-    acc0 = tl.zeros((D,), dtype=tl.float32)
-    acc1 = tl.zeros((D,), dtype=tl.float32)
-    acc2 = tl.zeros((D,), dtype=tl.float32)
+    if KV_FP4:
+        acc0_lo = tl.zeros((D // 2,), dtype=tl.float32); acc0_hi = tl.zeros((D // 2,), dtype=tl.float32)
+        acc1_lo = tl.zeros((D // 2,), dtype=tl.float32); acc1_hi = tl.zeros((D // 2,), dtype=tl.float32)
+        acc2_lo = tl.zeros((D // 2,), dtype=tl.float32); acc2_hi = tl.zeros((D // 2,), dtype=tl.float32)
+    else:
+        acc0 = tl.zeros((D,), dtype=tl.float32)
+        acc1 = tl.zeros((D,), dtype=tl.float32)
+        acc2 = tl.zeros((D,), dtype=tl.float32)
 
     kv_base = kv_h.to(tl.int64) * L * D
+    kv_p_base = kv_h.to(tl.int64) * L * (D // 2)
     sc_base = kv_h.to(tl.int64) * L
+    sc4_base = kv_h.to(tl.int64) * L * (D // 16)
     n_offs = tl.arange(0, BLOCK_N)
     ti = t_start
     while ti < t_end:
-        j = ti * BLOCK_N + n_offs
+        tile_id = tl.load(csa_tiles_ptr + ti).to(tl.int32) if USE_CSA_TILES else ti
+        j = tile_id * BLOCK_N + n_offs
         j_mask = j < n_valid
         j_i64 = j.to(tl.int64)
         kv_off = kv_base + j_i64[:, None] * D + d[None, :]
+        kvp_off = kv_p_base + j_i64[:, None] * (D // 2) + d64[None, :]
+        sc4_off = sc4_base + j_i64[:, None] * (D // 16) + g_idx[None, :]
 
-        if KV_INT8:
+        if KV_FP4:
+            k_pack = tl.load(k_cache_ptr + kvp_off, mask=j_mask[:, None], other=0)
+            ks4 = tl.load(k_s_ptr + sc4_off, mask=j_mask[:, None], other=0.0).to(tl.float32)
+            klm = k_pack & 7
+            klv = tl.where(klm <= 4, klm.to(tl.float32) * 0.5, tl.where(klm == 5, 3.0, tl.where(klm == 6, 4.0, 6.0)))
+            k_lo = tl.where((k_pack & 8) != 0, -klv, klv) * ks4
+            khm = (k_pack >> 4) & 7
+            khv = tl.where(khm <= 4, khm.to(tl.float32) * 0.5, tl.where(khm == 5, 3.0, tl.where(khm == 6, 4.0, 6.0)))
+            k_hi = tl.where((k_pack & 128) != 0, -khv, khv) * ks4
+            s0 = tl.sum(k_lo * q0_lo[None, :] + k_hi * q0_hi[None, :], axis=1)
+            s1 = tl.sum(k_lo * q1_lo[None, :] + k_hi * q1_hi[None, :], axis=1)
+            s2 = tl.sum(k_lo * q2_lo[None, :] + k_hi * q2_hi[None, :], axis=1)
+        elif KV_INT8:
             ks = tl.load(k_s_ptr + sc_base + j_i64, mask=j_mask, other=0.0).to(tl.float32)
             k_tile = tl.load(k_cache_ptr + kv_off, mask=j_mask[:, None], other=0).to(tl.float32)
             s0 = tl.sum(k_tile * q0[None, :], axis=1) * ks
@@ -1159,7 +1294,43 @@ def _inkling2_gqa_splitkv_stage1(
         s1 = tl.where(j_mask, s1, -1.0e9)
         s2 = tl.where(j_mask, s2, -1.0e9)
 
-        if KV_INT8:
+        if RECORD_TILE_MAX:
+            tmax = tl.max(tl.maximum(tl.maximum(s0, s1), s2), axis=0)
+            tbits = tmax.to(tl.int32, bitcast=True)
+            tsort = tl.where(tbits >= 0, tbits, tbits ^ 0x7FFFFFFF)
+            tl.atomic_max(tile_max_ptr + tile_id, tsort)
+
+        if KV_FP4:
+            v_pack = tl.load(v_cache_ptr + kvp_off, mask=j_mask[:, None], other=0)
+            vs4 = tl.load(v_s_ptr + sc4_off, mask=j_mask[:, None], other=0.0).to(tl.float32)
+            vlm = v_pack & 7
+            vlv = tl.where(vlm <= 4, vlm.to(tl.float32) * 0.5, tl.where(vlm == 5, 3.0, tl.where(vlm == 6, 4.0, 6.0)))
+            v_lo = tl.where((v_pack & 8) != 0, -vlv, vlv) * vs4
+            vhm = (v_pack >> 4) & 7
+            vhv = tl.where(vhm <= 4, vhm.to(tl.float32) * 0.5, tl.where(vhm == 5, 3.0, tl.where(vhm == 6, 4.0, 6.0)))
+            v_hi = tl.where((v_pack & 128) != 0, -vhv, vhv) * vs4
+
+            mn0 = tl.maximum(m0, tl.max(s0, axis=0))
+            a0 = tl.exp(m0 - mn0); p0 = tl.where(j_mask, tl.exp(s0 - mn0), 0.0)
+            l0 = l0 * a0 + tl.sum(p0, axis=0)
+            acc0_lo = acc0_lo * a0 + tl.sum(p0[:, None] * v_lo, axis=0)
+            acc0_hi = acc0_hi * a0 + tl.sum(p0[:, None] * v_hi, axis=0)
+            m0 = mn0
+
+            mn1 = tl.maximum(m1, tl.max(s1, axis=0))
+            a1 = tl.exp(m1 - mn1); p1 = tl.where(j_mask, tl.exp(s1 - mn1), 0.0)
+            l1 = l1 * a1 + tl.sum(p1, axis=0)
+            acc1_lo = acc1_lo * a1 + tl.sum(p1[:, None] * v_lo, axis=0)
+            acc1_hi = acc1_hi * a1 + tl.sum(p1[:, None] * v_hi, axis=0)
+            m1 = mn1
+
+            mn2 = tl.maximum(m2, tl.max(s2, axis=0))
+            a2 = tl.exp(m2 - mn2); p2 = tl.where(j_mask, tl.exp(s2 - mn2), 0.0)
+            l2 = l2 * a2 + tl.sum(p2, axis=0)
+            acc2_lo = acc2_lo * a2 + tl.sum(p2[:, None] * v_lo, axis=0)
+            acc2_hi = acc2_hi * a2 + tl.sum(p2[:, None] * v_hi, axis=0)
+            m2 = mn2
+        elif KV_INT8:
             vs = tl.load(v_s_ptr + sc_base + j_i64, mask=j_mask, other=0.0).to(tl.float32)
             v_tile = tl.load(v_cache_ptr + kv_off, mask=j_mask[:, None], other=0).to(tl.float32)
 
@@ -1194,9 +1365,61 @@ def _inkling2_gqa_splitkv_stage1(
     p_base0 = h0.to(tl.int64) * NUM_SPLITS + sp
     p_base1 = h1.to(tl.int64) * NUM_SPLITS + sp
     p_base2 = h2.to(tl.int64) * NUM_SPLITS + sp
-    tl.store(part_m_ptr + p_base0, m0); tl.store(part_l_ptr + p_base0, l0); tl.store(part_out_ptr + p_base0 * D + d, acc0)
-    tl.store(part_m_ptr + p_base1, m1); tl.store(part_l_ptr + p_base1, l1); tl.store(part_out_ptr + p_base1 * D + d, acc1)
-    tl.store(part_m_ptr + p_base2, m2); tl.store(part_l_ptr + p_base2, l2); tl.store(part_out_ptr + p_base2 * D + d, acc2)
+    tl.store(part_m_ptr + p_base0, m0); tl.store(part_l_ptr + p_base0, l0)
+    tl.store(part_m_ptr + p_base1, m1); tl.store(part_l_ptr + p_base1, l1)
+    tl.store(part_m_ptr + p_base2, m2); tl.store(part_l_ptr + p_base2, l2)
+    if KV_FP4:
+        tl.store(part_out_ptr + p_base0 * D + d64 * 2, acc0_lo)
+        tl.store(part_out_ptr + p_base0 * D + d64 * 2 + 1, acc0_hi)
+        tl.store(part_out_ptr + p_base1 * D + d64 * 2, acc1_lo)
+        tl.store(part_out_ptr + p_base1 * D + d64 * 2 + 1, acc1_hi)
+        tl.store(part_out_ptr + p_base2 * D + d64 * 2, acc2_lo)
+        tl.store(part_out_ptr + p_base2 * D + d64 * 2 + 1, acc2_hi)
+    else:
+        tl.store(part_out_ptr + p_base0 * D + d, acc0)
+        tl.store(part_out_ptr + p_base1 * D + d, acc1)
+        tl.store(part_out_ptr + p_base2 * D + d, acc2)
+
+
+@triton.jit
+def _csa_select_topk_kernel(
+    tile_max_ptr,    # [MAX_TILES] int32 sortable bits
+    n_valid_ptr,     # [1] int32
+    out_tiles_ptr,   # [MAX_TILES] int32
+    out_n_active_ptr,# [1] int32
+    topk_tiles,
+    pin_tiles,
+    recent_tiles,
+    MAX_TILES: tl.constexpr,
+):
+    """
+    Single-block HIP-graph-safe CSA2 tile selector:
+    Always retains `pin_tiles` + `recent_tiles`, plus top remaining middle tiles up to `topk_tiles`.
+    Outputs strictly chronological tile indices.
+    """
+    n_valid = tl.load(n_valid_ptr).to(tl.int32)
+    n_tiles = tl.minimum((n_valid + 63) // 64, MAX_TILES)
+    t_idx = tl.arange(0, MAX_TILES)
+    valid_t = t_idx < n_tiles
+
+    if n_tiles <= topk_tiles:
+        keep = valid_t
+    else:
+        keep = valid_t & ((t_idx < pin_tiles) | (t_idx >= (n_tiles - recent_tiles)))
+        sc = tl.load(tile_max_ptr + t_idx, mask=valid_t, other=-2130706432)
+        n_forced = tl.sum(keep.to(tl.int32), axis=0)
+        n_extra = tl.maximum(topk_tiles - n_forced, 0)
+        rem = tl.where(valid_t & (~keep), sc, -2130706432)
+        while n_extra > 0:
+            best_t = tl.argmax(rem, axis=0)
+            is_best = t_idx == best_t
+            keep = keep | is_best
+            rem = tl.where(is_best, -2130706432, rem)
+            n_extra -= 1
+
+    pos = tl.cumsum(keep.to(tl.int32), axis=0) - 1
+    tl.store(out_tiles_ptr + pos, t_idx, mask=keep)
+    tl.store(out_n_active_ptr, tl.sum(keep.to(tl.int32), axis=0))
 
 
 @triton.jit
@@ -1598,16 +1821,18 @@ def inkling2_qkv_prep_sliding_triton(
     sinks_out = torch.empty((24,), device=q_raw.device, dtype=q_h.dtype)
     L = int(k_cache.shape[2])
     H_in = int(q_h.numel())
+    kv_fp4 = (k_cache.dtype == torch.uint8) and (k_scale is not None) and (v_scale is not None)
     kv_int8 = (k_cache.dtype == torch.int8) and (k_scale is not None) and (v_scale is not None)
+    has_sc = kv_fp4 or kv_int8
     _inkling2_qkv_prep_sliding_kernel[(88,)](
         q_raw, rel_raw, k_raw, v_raw, q_h, sink_w, q_scale, rel_scale,
         k_state, k_cw, v_state, v_cw,
         q_out, rel_out, sinks_out, k_cache, v_cache,
-        k_scale if kv_int8 else q_out,
-        v_scale if kv_int8 else q_out,
+        k_scale if has_sc else q_out,
+        v_scale if has_sc else q_out,
         cur_pos,
         L, H_in, float(q_thr), float(rel_thr), float(v_eps),
-        KV_INT8=kv_int8,
+        KV_INT8=kv_int8, KV_FP4=kv_fp4,
         INV_SQRT5=1.0 / math.sqrt(5.0),
         SLIDING_MASK=sliding_window - 1,
         D=128, D_REL=16, BLOCK_K=512, num_warps=4,
@@ -1652,18 +1877,20 @@ def inkling2_qkv_prep_full_triton(
     L = int(k_cache.shape[2])
     H_in = int(q_h.numel())
     use_vault = write_slot is not None and slot_pos is not None
+    kv_fp4 = (k_cache.dtype == torch.uint8) and (k_scale is not None) and (v_scale is not None)
     kv_int8 = (k_cache.dtype == torch.int8) and (k_scale is not None) and (v_scale is not None)
+    has_sc = kv_fp4 or kv_int8
     ws_ptr = write_slot if use_vault else cur_pos
     sp_ptr = slot_pos if use_vault else cur_pos
     _inkling2_qkv_prep_full_kernel[(88,)](
         q_raw, rel_raw, k_raw, v_raw, q_h, k_h, v_h, sink_w, k_wp, v_wp, q_scale, rel_scale,
         k_state, k_sw, v_state, v_sw,
         q_out, rel_out, sinks_out, k_cache, v_cache,
-        k_scale if kv_int8 else q_out,
-        v_scale if kv_int8 else q_out,
+        k_scale if has_sc else q_out,
+        v_scale if has_sc else q_out,
         cur_pos, ws_ptr, sp_ptr,
         L, H_in, float(q_thr), float(rel_thr), float(v_eps), float(log_alpha), float(log_n_floor),
-        KV_INT8=kv_int8, USE_VAULT_SLOT=use_vault, D=128, D_REL=16, BLOCK_K=512, num_warps=4,
+        KV_INT8=kv_int8, KV_FP4=kv_fp4, USE_VAULT_SLOT=use_vault, D=128, D_REL=16, BLOCK_K=512, num_warps=4,
     )
     return q_out, rel_out, sinks_out
 
@@ -1687,34 +1914,64 @@ def inkling2_decode_attn_gqa_splitkv_triton(
     num_splits: int = 8,
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
+    tile_max: Optional[torch.Tensor] = None,
+    csa_tiles: Optional[torch.Tensor] = None,
+    csa_n_tiles: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """320 GB/s GQA-grouped Split-KV decode attention (BF16 or 1.49x faster INT8 KV) + FREE fused o_gate sigmoid."""
+    """320 GB/s GQA-grouped Split-KV decode attention (BF16, INT8, or FP4 E2M1) + CSA2 tile reuse + fused o_gate."""
     L = int(k_cache.shape[2])
     p_out, p_m, p_l, dummy_i32 = _get_splitkv_scratch(q.device, 24, num_splits, 128)
     use_slot = n_valid is not None and slot_pos is not None
     has_vb = vault_bias is not None
     has_og = o_gate is not None
+    kv_fp4 = (k_cache.dtype == torch.uint8) and (k_scale is not None) and (v_scale is not None)
     kv_int8 = (k_cache.dtype == torch.int8) and (k_scale is not None) and (v_scale is not None)
+    has_sc = kv_fp4 or kv_int8
+    rec_tm = tile_max is not None
+    use_csa = (csa_tiles is not None) and (csa_n_tiles is not None)
     out = torch.empty((24, 128), device=q.device, dtype=q.dtype)
     _inkling2_gqa_splitkv_stage1[(8, num_splits)](
         q, k_cache, v_cache,
-        k_scale if kv_int8 else out,
-        v_scale if kv_int8 else out,
+        k_scale if has_sc else out,
+        v_scale if has_sc else out,
         rel_states, rel_proj, sinks, cur_pos,
         n_valid if use_slot else dummy_i32,
         slot_pos if use_slot else dummy_i32,
         vault_bias if has_vb else p_m,
+        tile_max if rec_tm else dummy_i32,
+        csa_tiles if use_csa else dummy_i32,
+        csa_n_tiles if use_csa else dummy_i32,
         p_out, p_m, p_l,
         L, float(scaling),
-        KV_INT8=kv_int8, IS_SLIDING=is_sliding, USE_SLOT_POS=use_slot, HAS_VAULT_BIAS=has_vb,
+        KV_INT8=kv_int8, KV_FP4=kv_fp4, IS_SLIDING=is_sliding, USE_SLOT_POS=use_slot, HAS_VAULT_BIAS=has_vb,
+        RECORD_TILE_MAX=rec_tm, USE_CSA_TILES=use_csa,
         SLIDING_WIN=sliding_window, REL_EXTENT=rel_extent,
-        NUM_SPLITS=num_splits, D=128, D_REL=16, BLOCK_N=64 if kv_int8 else 32, num_warps=4,
+        NUM_SPLITS=num_splits, D=128, D_REL=16, BLOCK_N=64 if has_sc else 32, num_warps=4,
     )
     _inkling2_gqa_splitkv_reduce[(24,)](
         p_out, p_m, p_l, o_gate if has_og else out, out,
         NUM_SPLITS=num_splits, D=128, HAS_OGATE=has_og, num_warps=2,
     )
     return out
+
+
+def csa_select_topk_tiles_gpu(
+    tile_max_gpu: torch.Tensor,
+    n_valid_gpu: torch.Tensor,
+    out_tiles_gpu: torch.Tensor,
+    out_n_active_gpu: torch.Tensor,
+    topk_tiles: int,
+    pin_tiles: int = 2,
+    recent_tiles: int = 4,
+) -> None:
+    """HIP-graph-safe CSA2 tile selector: preserves pinned+recent tiles + top-scoring middle tiles."""
+    max_tiles = int(out_tiles_gpu.numel())
+    _csa_select_topk_kernel[(1,)](
+        tile_max_gpu, n_valid_gpu, out_tiles_gpu, out_n_active_gpu,
+        int(topk_tiles), int(pin_tiles), int(recent_tiles),
+        MAX_TILES=max_tiles if (max_tiles & (max_tiles - 1)) == 0 else (1 << (max_tiles - 1).bit_length()),
+        num_warps=4,
+    )
 
 
 def short_conv1d_res_add_fp32_triton(
