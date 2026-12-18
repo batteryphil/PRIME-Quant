@@ -1413,6 +1413,7 @@ try:
         force_gpu: bool = False
         allow_fast_fallback: bool = True
         savings_mode: str = "compress"  # "compress" | "draft" | "chat_offload"
+        smart_mode: Optional[str] = None  # None | "auto" | "tir" | "code" | "math" | "reasoning" | "chat" | "off"
         # Cross-Conversation RAG extensions
         use_rag: Any = False  # False | True | "auto"
         rag_top_k: int = 6
@@ -1808,6 +1809,110 @@ def create_app(manager: GPUWorkerManager):
         min_ans = max(int(req_min_answer), int(max_answer_toks))
         return eff, think_cap, total_budget, min_ans
 
+    async def _run_smart_engine(
+        *,
+        user_prompt: str,
+        prefix_msgs: List[Dict[str, str]],
+        model: Optional[str],
+        req_smart_mode: str,
+        eff: str,
+        max_toks: int,
+        req_think_cap: int,
+        repeat_penalty: float,
+        force_gpu: bool,
+        allow_fast_fallback: bool,
+        savings_mode: str,
+        seed: Optional[int] = 42,
+        top_k: Optional[int] = None,
+        min_p: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
+        stop_list: Optional[List[str]] = None,
+    ) -> tuple[str, Any, Dict[str, Any], Dict[str, Any]]:
+        _this_dir = os.path.dirname(os.path.abspath(__file__))
+        if _this_dir not in sys.path:
+            sys.path.insert(0, _this_dir)
+        from inkling_smart_engine import InklingSmartEngine
+
+        smart_max_new = max(1024, min(int(max_toks), 2048))
+        smart_think = min(600, int(req_think_cap) if int(req_think_cap) > 0 else 600)
+        eff_smart = "medium" if eff in ("low", "minimal", "none") else eff
+
+        class _ServerManagerAdapter:
+            def __init__(self) -> None:
+                self.prompt_tokens = 0
+                self.completion_tokens = 0
+                self.cloud_in_saved = 0
+                self.cloud_out_saved = 0
+                self.cloud_total_saved = 0
+                self.last_res: Dict[str, Any] = {}
+
+            def generate(self, prompt_or_msgs: Any, **kw: Any) -> Dict[str, Any]:
+                if isinstance(prompt_or_msgs, list):
+                    turn_msgs = list(prefix_msgs) + list(prompt_or_msgs)
+                else:
+                    turn_msgs = list(prefix_msgs) + [{"role": "user", "content": str(prompt_or_msgs)}]
+                raw_stop = kw.get("stop_strings") if kw.get("stop_strings") is not None else kw.get("stop", stop_list)
+                if isinstance(raw_stop, str):
+                    turn_stop = [raw_stop] if raw_stop else stop_list
+                elif isinstance(raw_stop, list):
+                    turn_stop = [str(s) for s in raw_stop if isinstance(s, str) and s] or stop_list
+                else:
+                    turn_stop = stop_list
+                res_turn = manager.generate(
+                    turn_msgs,
+                    model=model,
+                    max_new_tokens=int(kw.get("max_new_tokens", smart_max_new)),
+                    reasoning_effort=str(kw.get("reasoning_effort", eff_smart)),
+                    temperature=float(kw.get("temperature", 0.0)),
+                    top_p=float(kw.get("top_p", 1.0)),
+                    top_k=0 if top_k is None else int(top_k),
+                    min_p=0.0 if min_p is None else float(min_p),
+                    repeat_penalty=float(repeat_penalty),
+                    presence_penalty=0.0 if presence_penalty is None else float(presence_penalty),
+                    max_thinking_tokens=int(kw.get("max_thinking_tokens", smart_think)),
+                    min_answer_tokens=0,
+                    seed=kw.get("seed", seed),
+                    stop=turn_stop,
+                    force=force_gpu,
+                    allow_fast_fallback=allow_fast_fallback,
+                    track_cloud_savings=True,
+                    savings_mode=savings_mode,
+                )
+                st = res_turn.get("stats") or {}
+                self.prompt_tokens += int(st.get("prompt_tokens", 0))
+                self.completion_tokens += int(res_turn.get("n_tokens", 0))
+                self.cloud_in_saved += int(res_turn.get("cloud_input_tokens_saved_est", 0))
+                self.cloud_out_saved += int(res_turn.get("cloud_output_tokens_saved_est", 0))
+                self.cloud_total_saved += int(res_turn.get("cloud_tokens_saved_est", 0))
+                self.last_res = res_turn
+                return res_turn
+
+        adapter = _ServerManagerAdapter()
+        smart_eng = InklingSmartEngine(adapter, sandbox_timeout=2.5)
+        model_lower = (model or "").strip().lower()
+        if req_smart_mode in ("auto", "code", "tir", "math", "reasoning", "chat"):
+            smart_mode_arg = req_smart_mode
+        elif model_lower.endswith("-tir") or model_lower.endswith("-tir-rag"):
+            smart_mode_arg = "tir"
+        else:
+            smart_mode_arg = "auto"
+
+        try:
+            smart_answer = await asyncio.to_thread(
+                smart_eng.solve_auto,
+                user_prompt,
+                mode=smart_mode_arg,
+                reasoning_effort=eff_smart,
+                max_new_tokens=smart_max_new,
+                max_thinking_tokens=smart_think,
+                seed=seed if seed is not None else 42,
+            )
+        except RuntimeError as exc:
+            code = 503 if "GPU_BUSY" in str(exc) else 500
+            raise HTTPException(status_code=code, detail=str(exc))
+
+        return smart_answer, adapter, dict(adapter.last_res), dict(smart_eng.last_trace)
+
     @app.post("/distill")
     async def distill(req: DistillRequest) -> Dict[str, Any]:
         messages: List[Dict[str, str]] = []
@@ -1838,6 +1943,73 @@ def create_app(manager: GPUWorkerManager):
             int(req.max_thinking_tokens),
             int(req.min_answer_tokens),
         )
+
+        _this_dir = os.path.dirname(os.path.abspath(__file__))
+        if _this_dir not in sys.path:
+            sys.path.insert(0, _this_dir)
+        from inkling_smart_engine import classify_smart_route
+
+        req_smart_mode = (req.smart_mode or "").strip().lower()
+        sys_lower = req.system.lower()
+        is_strict_format = any(
+            tok in sys_lower
+            for tok in ("return only", "output only", "valid json", "unified diff", "target_slice")
+        )
+        auto_distill_candidate = (
+            req_smart_mode == ""
+            and req.savings_mode == "draft"
+            and (not is_strict_format)
+            and is_default_inkling_model(req.model)
+            and len(req.prompt) <= 2400
+        )
+        default_route_guess = classify_smart_route(req.prompt) if auto_distill_candidate else "chat"
+        use_smart = (
+            req_smart_mode != "off"
+            and (
+                is_smart_inkling_model(req.model)
+                or req_smart_mode in ("auto", "code", "math", "reasoning", "tir")
+                or (auto_distill_candidate and default_route_guess != "chat")
+            )
+        )
+        if use_smart:
+            smart_answer, adapter, last_res, smart_trace = await _run_smart_engine(
+                user_prompt=req.prompt,
+                prefix_msgs=messages[:-1],
+                model=req.model,
+                req_smart_mode=req_smart_mode,
+                eff=eff,
+                max_toks=int(req.max_output_tokens),
+                req_think_cap=int(req.max_thinking_tokens),
+                repeat_penalty=float(req.repeat_penalty),
+                force_gpu=req.force_gpu,
+                allow_fast_fallback=req.allow_fast_fallback,
+                savings_mode=req.savings_mode,
+                seed=42,
+            )
+            stats = last_res.get("stats") or {}
+            spec = stats.get("speculative") or {}
+            cleaned_answer = _trim_tail_repetition(smart_answer)
+            out_payload: Dict[str, Any] = {
+                "ok": True,
+                "answer": cleaned_answer,
+                "thinking": last_res.get("thinking", ""),
+                "prompt_tokens": adapter.prompt_tokens,
+                "output_tokens": adapter.completion_tokens,
+                "tok_s": last_res.get("tok_s", 0.0),
+                "prefill_ms": last_res.get("prefill_ms", 0.0),
+                "finish_reason": stats.get("finish_reason", "stop"),
+                "spec_avg_tokens_per_verify": spec.get("avg_tokens_per_verify", 0.0),
+                "cloud_input_tokens_saved_est": adapter.cloud_in_saved,
+                "cloud_output_tokens_saved_est": adapter.cloud_out_saved,
+                "cloud_tokens_saved_est": adapter.cloud_total_saved,
+                "checkpoint": last_res.get("checkpoint"),
+                "arch": last_res.get("arch"),
+                "downshifted_from": last_res.get("downshifted_from"),
+                "smart": smart_trace,
+            }
+            if rag_meta is not None:
+                out_payload["rag"] = rag_meta
+            return out_payload
 
         try:
             res = await asyncio.to_thread(
@@ -1937,7 +2109,7 @@ def create_app(manager: GPUWorkerManager):
         _this_dir = os.path.dirname(os.path.abspath(__file__))
         if _this_dir not in sys.path:
             sys.path.insert(0, _this_dir)
-        from inkling_smart_engine import InklingSmartEngine, classify_smart_route
+        from inkling_smart_engine import classify_smart_route
 
         has_user_msg = any(m.get("role") == "user" for m in msgs)
         last_user_idx = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["role"] == "user"), len(msgs) - 1) if msgs else 0
@@ -1960,77 +2132,24 @@ def create_app(manager: GPUWorkerManager):
             )
         )
         if use_smart:
-            smart_max_new = max(1024, min(int(max_toks), 2048))
-            smart_think = min(600, int(req.max_thinking_tokens) if int(req.max_thinking_tokens) > 0 else 600)
-            eff_smart = "medium" if eff in ("low", "minimal", "none") else eff
-
-            class _ServerManagerAdapter:
-                def __init__(self) -> None:
-                    self.prompt_tokens = 0
-                    self.completion_tokens = 0
-                    self.last_res: Dict[str, Any] = {}
-
-                def generate(self, prompt_or_msgs: Any, **kw: Any) -> Dict[str, Any]:
-                    if isinstance(prompt_or_msgs, list):
-                        turn_msgs = list(prefix_msgs) + list(prompt_or_msgs)
-                    else:
-                        turn_msgs = list(prefix_msgs) + [{"role": "user", "content": str(prompt_or_msgs)}]
-                    raw_stop = kw.get("stop_strings") if kw.get("stop_strings") is not None else kw.get("stop", stop_list)
-                    if isinstance(raw_stop, str):
-                        turn_stop = [raw_stop] if raw_stop else stop_list
-                    elif isinstance(raw_stop, list):
-                        turn_stop = [str(s) for s in raw_stop if isinstance(s, str) and s] or stop_list
-                    else:
-                        turn_stop = stop_list
-                    res_turn = manager.generate(
-                        turn_msgs,
-                        model=req.model,
-                        max_new_tokens=int(kw.get("max_new_tokens", smart_max_new)),
-                        reasoning_effort=str(kw.get("reasoning_effort", eff_smart)),
-                        temperature=float(kw.get("temperature", 0.0)),
-                        top_p=float(kw.get("top_p", 1.0)),
-                        top_k=req.top_k,
-                        min_p=req.min_p,
-                        repeat_penalty=float(req.repeat_penalty),
-                        presence_penalty=req.presence_penalty,
-                        max_thinking_tokens=int(kw.get("max_thinking_tokens", smart_think)),
-                        min_answer_tokens=0,
-                        seed=kw.get("seed", req.seed),
-                        stop=turn_stop,
-                        force=req.force_gpu,
-                        allow_fast_fallback=req.allow_fast_fallback,
-                        track_cloud_savings=True,
-                        savings_mode="chat_offload",
-                    )
-                    st = res_turn.get("stats") or {}
-                    self.prompt_tokens += int(st.get("prompt_tokens", 0))
-                    self.completion_tokens += int(res_turn.get("n_tokens", 0))
-                    self.last_res = res_turn
-                    return res_turn
-
-            adapter = _ServerManagerAdapter()
-            smart_eng = InklingSmartEngine(adapter, sandbox_timeout=2.5)
-            model_lower = (req.model or "").strip().lower()
-            if req_smart_mode in ("auto", "code", "tir", "math", "reasoning", "chat"):
-                smart_mode_arg = req_smart_mode
-            elif model_lower.endswith("-tir") or model_lower.endswith("-tir-rag"):
-                smart_mode_arg = "tir"
-            else:
-                smart_mode_arg = "auto"
-
-            try:
-                smart_answer = await asyncio.to_thread(
-                    smart_eng.solve_auto,
-                    user_prompt,
-                    mode=smart_mode_arg,
-                    reasoning_effort=eff_smart,
-                    max_new_tokens=smart_max_new,
-                    max_thinking_tokens=smart_think,
-                    seed=req.seed if req.seed is not None else 42,
-                )
-            except RuntimeError as exc:
-                code = 503 if "GPU_BUSY" in str(exc) else 500
-                raise HTTPException(status_code=code, detail=str(exc))
+            smart_answer, adapter, last_res, smart_trace = await _run_smart_engine(
+                user_prompt=user_prompt,
+                prefix_msgs=prefix_msgs,
+                model=req.model,
+                req_smart_mode=req_smart_mode,
+                eff=eff,
+                max_toks=int(max_toks),
+                req_think_cap=int(req.max_thinking_tokens),
+                repeat_penalty=float(req.repeat_penalty),
+                force_gpu=req.force_gpu,
+                allow_fast_fallback=req.allow_fast_fallback,
+                savings_mode="chat_offload",
+                seed=req.seed if req.seed is not None else 42,
+                top_k=req.top_k,
+                min_p=req.min_p,
+                presence_penalty=req.presence_penalty,
+                stop_list=stop_list,
+            )
 
             if req.stream:
                 async def _smart_sse():
@@ -2045,14 +2164,13 @@ def create_app(manager: GPUWorkerManager):
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
                 )
 
-            last_res = adapter.last_res
             pq_meta: Dict[str, Any] = {
                 "checkpoint": last_res.get("checkpoint"),
                 "arch": last_res.get("arch"),
                 "downshifted_from": last_res.get("downshifted_from"),
                 "tok_s": last_res.get("tok_s"),
                 "prefill_ms": last_res.get("prefill_ms"),
-                "smart": smart_eng.last_trace,
+                "smart": smart_trace,
             }
             if rag_meta is not None:
                 pq_meta["rag"] = rag_meta

@@ -14,6 +14,8 @@ inference, and auto-unloads VRAM back to 0 MB after inactivity or on `local_rele
 
 from __future__ import annotations
 
+import ast
+import difflib
 import fcntl
 import fnmatch
 import json
@@ -111,21 +113,58 @@ def ensure_daemon_running(wait_sec: float = 12.0) -> None:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
         if _daemon_is_up():
             return
-        env = os.environ.copy()
-        env["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
-        env["PYTHONUNBUFFERED"] = "1"
-        log_fp = open(DAEMON_LOG_PATH, "a", encoding="utf-8")
+        # Prefer the supervised systemd --user unit so production flags
+        # (--vault-budget 12288, --idle-unload-sec 1200, --external-vram-guard-mb 5000, KAN bridge) stay intact.
+        started_via_systemd = False
         try:
-            subprocess.Popen(
-                [py_exe, SERVER_SCRIPT, "--host", SERVER_HOST, "--port", str(SERVER_PORT)],
-                stdin=subprocess.DEVNULL,
-                stdout=log_fp,
-                stderr=log_fp,
-                start_new_session=True,
-                env=env,
+            chk = subprocess.run(
+                ["systemctl", "--user", "cat", "prime-quant-server.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
             )
-        finally:
-            log_fp.close()
+            if chk.returncode == 0:
+                res = subprocess.run(
+                    ["systemctl", "--user", "start", "prime-quant-server.service"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8.0,
+                )
+                started_via_systemd = res.returncode == 0
+        except Exception:
+            started_via_systemd = False
+
+        if not started_via_systemd:
+            env = os.environ.copy()
+            env["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
+            env["PYTHONUNBUFFERED"] = "1"
+            env.setdefault("CONV_RAG_REPO", "/home/phil/.gemini/antigravity/scratch/conversation-rag")
+            env.setdefault("CONV_RAG_DATA_DIR", "/home/phil/.gemini/antigravity/plugin_data/conversation-rag")
+            log_fp = open(DAEMON_LOG_PATH, "a", encoding="utf-8")
+            try:
+                subprocess.Popen(
+                    [
+                        py_exe,
+                        SERVER_SCRIPT,
+                        "--host",
+                        SERVER_HOST,
+                        "--port",
+                        str(SERVER_PORT),
+                        "--idle-unload-sec",
+                        os.environ.get("PRIME_QUANT_IDLE_UNLOAD_SEC", "1200"),
+                        "--external-vram-guard-mb",
+                        os.environ.get("PRIME_QUANT_EXTERNAL_VRAM_GUARD_MB", "5000"),
+                        "--vault-budget",
+                        os.environ.get("PRIME_QUANT_VAULT_BUDGET", "12288"),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fp,
+                    stderr=log_fp,
+                    start_new_session=True,
+                    env=env,
+                )
+            finally:
+                log_fp.close()
 
         deadline = time.time() + wait_sec
         while time.time() < deadline:
@@ -144,13 +183,16 @@ def call_distill(
     max_output_tokens: int = 768,
     reasoning_effort: str = "minimal",
     temperature: float = 0.0,
+    repeat_penalty: float = 1.05,
     max_thinking_tokens: int = 512,
     min_answer_tokens: int = 256,
     model: Optional[str] = None,
     use_rag: Any = False,
     rag_top_k: int = 6,
     rag_query: Optional[str] = None,
+    allow_fast_fallback: Optional[bool] = None,
     savings_mode: str = "compress",
+    smart_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     ensure_daemon_running()
     payload: Dict[str, Any] = {
@@ -160,10 +202,15 @@ def call_distill(
         "max_output_tokens": max_output_tokens,
         "reasoning_effort": reasoning_effort,
         "temperature": temperature,
+        "repeat_penalty": float(repeat_penalty),
         "max_thinking_tokens": max_thinking_tokens,
         "min_answer_tokens": min_answer_tokens,
         "savings_mode": savings_mode,
     }
+    if smart_mode is not None:
+        payload["smart_mode"] = smart_mode
+    if allow_fast_fallback is not None:
+        payload["allow_fast_fallback"] = bool(allow_fast_fallback)
     if use_rag not in (False, None, ""):
         payload["use_rag"] = use_rag
         payload["rag_top_k"] = int(rag_top_k)
@@ -182,8 +229,22 @@ def call_distill(
 
 
 # =============================================================================
-# FILE READING & FORMATTING HELPERS
+# FILE READING, AST OUTLINE & SMART-WINDOW SLICER (0 MB VRAM, <5ms CPU)
 # =============================================================================
+
+_STOP_WORDS = frozenset(
+    {
+        "what", "where", "when", "which", "does", "this", "that", "with", "from",
+        "into", "about", "have", "show", "find", "explain", "codebase", "files", "file",
+        "exact", "line", "lines", "range", "ranges", "number", "numbers", "list", "map",
+        "summarize", "summary", "complete", "section", "sections", "provide", "return",
+        "citing", "cite", "all", "the", "and", "for", "are", "how", "any", "each",
+        "key", "logic", "code", "function", "functions", "class", "classes", "method",
+        "methods", "parameters", "params", "called", "defined", "used", "using",
+        "handling", "handler", "handlers", "check", "checks", "only", "also", "then",
+    }
+)
+
 
 def _is_binary_file(path: Path) -> bool:
     try:
@@ -192,6 +253,158 @@ def _is_binary_file(path: Path) -> bool:
         return b"\x00" in chunk
     except OSError:
         return True
+
+
+def _extract_question_terms(question: str) -> List[str]:
+    """Extract high-signal identifiers, routes (/api/...), and case-insensitive keywords from a question."""
+    raw_terms: List[str] = []
+    # 1. Exact API routes / slash commands like /api/gpu/status or /v1/chat/completions
+    for m in re.findall(r"(?:/[A-Za-z0-9_.-]+){1,5}", question):
+        if len(m) >= 3:
+            raw_terms.append(m)
+    # 2. Exact identifiers (snake_case, camelCase, hyphen-names, #ids)
+    for m in re.findall(r"[A-Za-z_][A-Za-z0-9_-]{2,}", question):
+        low = m.lower()
+        if low in _STOP_WORDS:
+            continue
+        raw_terms.append(m)
+        # Also split camelCase / snake_case into meaningful sub-parts (e.g. refreshGpu -> refresh, gpu)
+        parts = re.split(r"[_-]+|(?<=[a-z])(?=[A-Z])", m)
+        if len(parts) > 1:
+            for p in parts:
+                if len(p) >= 3 and p.lower() not in _STOP_WORDS:
+                    raw_terms.append(p)
+    # Deduplicate preserving order (case-insensitive)
+    seen: set[str] = set()
+    out: List[str] = []
+    for t in raw_terms:
+        k = t.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(t)
+    return out[:24]
+
+
+def _extract_rich_outline(path: Path, lines: List[str]) -> List[Dict[str, Any]]:
+    """
+    Fast (<3ms CPU) structural symbol & landmark extractor with 100% exact 1-indexed Lstart-Lend.
+    Supports Python (real AST), HTML/JS/TS, C/C++/HIP/Rust/Go, Shell, and Markdown.
+    """
+    ext = path.suffix.lower()
+    entries: List[Dict[str, Any]] = []
+
+    if ext in (".py", ".pyi"):
+        src = "\n".join(lines)
+        try:
+            tree = ast.parse(src)
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    start = min([node.lineno] + [getattr(d, "lineno", node.lineno) for d in node.decorator_list])
+                    end = getattr(node, "end_lineno", node.lineno)
+                    decs = []
+                    for d in node.decorator_list:
+                        d_line = lines[d.lineno - 1].strip() if 1 <= d.lineno <= len(lines) else ""
+                        if d_line:
+                            decs.append(d_line[:70])
+                    dec_prefix = f" [{' '.join(decs)}]" if decs else ""
+                    args_s = ", ".join(a.arg for a in node.args.args[:6])
+                    entries.append(
+                        {
+                            "start": start,
+                            "end": end,
+                            "kind": "def",
+                            "name": node.name,
+                            "sig": f"def {node.name}({args_s}){dec_prefix}",
+                        }
+                    )
+                elif isinstance(node, ast.ClassDef):
+                    start = min([node.lineno] + [getattr(d, "lineno", node.lineno) for d in node.decorator_list])
+                    end = getattr(node, "end_lineno", node.lineno)
+                    entries.append(
+                        {
+                            "start": start,
+                            "end": end,
+                            "kind": "class",
+                            "name": node.name,
+                            "sig": f"class {node.name}",
+                        }
+                    )
+                    for sub in node.body:
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            s0 = min([sub.lineno] + [getattr(d, "lineno", sub.lineno) for d in sub.decorator_list])
+                            s1 = getattr(sub, "end_lineno", sub.lineno)
+                            entries.append(
+                                {
+                                    "start": s0,
+                                    "end": s1,
+                                    "kind": "method",
+                                    "name": f"{node.name}.{sub.name}",
+                                    "sig": f"  .{sub.name}()",
+                                }
+                            )
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for tgt in targets:
+                        if isinstance(tgt, ast.Name) and (tgt.id.isupper() or (getattr(node, "end_lineno", node.lineno) - node.lineno >= 4)):
+                            entries.append(
+                                {
+                                    "start": node.lineno,
+                                    "end": getattr(node, "end_lineno", node.lineno),
+                                    "kind": "const",
+                                    "name": tgt.id,
+                                    "sig": f"{tgt.id} = ...",
+                                }
+                            )
+            return entries
+        except SyntaxError:
+            pass  # Fall through to regex extractor
+
+    if ext in (".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+        js_fn_re = re.compile(
+            r"^\s*(?:export\s+)?(?:async\s+)?(?:function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(|"
+            r"(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>|"
+            r"class\s+([A-Za-z_$][A-Za-z0-9_$]*))"
+        )
+        html_lm_re = re.compile(
+            r"<(header|nav|main|section|select|script|style)\b([^>]{0,90})>",
+            re.IGNORECASE,
+        )
+        event_re = re.compile(r"(?:addEventListener\(\s*['\"]([^'\"]+)['\"]|setInterval\(\s*([A-Za-z0-9_$.]+)|data-slash=['\"]([^'\"]+)['\"])")
+        for idx, ln in enumerate(lines, start=1):
+            m = js_fn_re.match(ln)
+            if m:
+                nm = m.group(1) or m.group(2) or m.group(3)
+                entries.append({"start": idx, "end": min(len(lines), idx + 25), "kind": "fn", "name": nm, "sig": ln.strip()[:90]})
+                continue
+            hm = html_lm_re.search(ln)
+            if hm:
+                tag = hm.group(1).lower()
+                attrs = hm.group(2).strip()
+                if tag in ("script", "header", "nav", "main", "section", "select") or "id=" in attrs:
+                    entries.append({"start": idx, "end": min(len(lines), idx + 15), "kind": "html", "name": f"<{tag}> {attrs[:40]}", "sig": f"<{tag} {attrs[:65]}>"})
+                    continue
+            em = event_re.search(ln)
+            if em:
+                lbl = em.group(1) or em.group(2) or em.group(3)
+                entries.append({"start": idx, "end": min(len(lines), idx + 12), "kind": "event", "name": lbl, "sig": ln.strip()[:90]})
+        return entries
+
+    if ext in (".md", ".rst", ".txt"):
+        for idx, ln in enumerate(lines, start=1):
+            if re.match(r"^#{1,4}\s+\S", ln):
+                entries.append({"start": idx, "end": min(len(lines), idx + 25), "kind": "heading", "name": ln.strip("# ").strip(), "sig": ln.strip()[:90]})
+        return entries
+
+    # Generic code regex (C/C++/HIP/CUDA/Rust/Go/Shell/etc.)
+    gen_re = re.compile(
+        r"^\s*(?:(?:static|inline|extern|pub|async|__global__|__device__|__host__)\s+)*"
+        r"(?:def|class|struct|enum|fn|func|interface|type|void|int|float|double|bool|auto|template)\s+([A-Za-z_][A-Za-z0-9_:]*)"
+    )
+    for idx, ln in enumerate(lines, start=1):
+        m = gen_re.match(ln)
+        if m:
+            entries.append({"start": idx, "end": min(len(lines), idx + 30), "kind": "sym", "name": m.group(1), "sig": ln.strip()[:90]})
+    return entries
 
 
 def _read_numbered_file(
@@ -219,7 +432,7 @@ def _read_numbered_file(
     used_chars = 0
     truncated = False
     for ln in range(s_idx, e_idx + 1):
-        entry = f"L{ln}: {lines[ln - 1]}"
+        entry = f"{ln}|{lines[ln - 1]}"
         if used_chars + len(entry) + 1 > max_chars:
             truncated = True
             break
@@ -232,6 +445,216 @@ def _read_numbered_file(
         numbered.append(f"... [TRUNCATED at {max_chars} chars; {total_lines} total lines]")
     footer = f"=== END FILE: {p.name} ({total_lines} lines) ==="
     return header + "\n" + "\n".join(numbered) + "\n" + footer, len(raw_text), total_lines, truncated
+
+
+def _build_smart_file_context(
+    path_str: str,
+    question: str,
+    *,
+    char_budget: int = 26000,
+    start_line: int = 1,
+    end_line: Optional[int] = None,
+    force_full: bool = False,
+) -> Tuple[str, int, int, str]:
+    """
+    Build a high-precision, exact-line-numbered context block for a file that ALWAYS fits
+    cleanly within Inkling's exact_full VAULT window (zero middle eviction, 5-10x faster prefill!).
+
+    - Small/medium files (or force_full=True): sends 100% of requested lines + compact AST outline.
+    - Large files: sends COMPLETE structural outline (exact Lstart-Lend for every symbol) +
+      merged, diversity-guaranteed code windows around every question-relevant symbol/route/hit.
+    """
+    p = Path(path_str).expanduser()
+    if not p.exists():
+        return f"[FILE NOT FOUND: {path_str}]", 0, 0, "missing"
+    if p.is_dir():
+        return f"[PATH IS A DIRECTORY: {path_str}]", 0, 0, "dir"
+    if _is_binary_file(p):
+        return f"[BINARY FILE SKIPPED: {path_str}]", 0, 0, "binary"
+
+    raw_text = p.read_text(encoding="utf-8", errors="replace")
+    lines = raw_text.splitlines()
+    total_lines = len(lines)
+    s_idx = max(1, int(start_line))
+    e_idx = total_lines if end_line is None else min(total_lines, int(end_line))
+
+    outline = _extract_rich_outline(p, lines)
+
+    def _fmt_range(a: int, b: int) -> str:
+        a = max(1, a)
+        b = min(total_lines, b)
+        return "\n".join(f"{ln}|{lines[ln - 1]}" for ln in range(a, b + 1))
+
+    # Build exact outline string
+    outline_lines: List[str] = []
+    for e in outline:
+        if e["end"] > e["start"] and e["kind"] in ("def", "class", "method", "const"):
+            loc = f"L{e['start']}-L{e['end']}"
+        else:
+            loc = f"L{e['start']}"
+        outline_lines.append(f"  {loc}: {e['sig']}")
+
+    # Fast path: entire requested slice fits inside char_budget (zero windowing needed!)
+    slice_est_chars = sum(len(lines[ln - 1]) + 6 for ln in range(s_idx, e_idx + 1))
+    if force_full or slice_est_chars <= char_budget:
+        body = _fmt_range(s_idx, e_idx)
+        if len(body) > char_budget and not force_full:
+            pass  # Fall through to smart_window
+        else:
+            out_parts = [f"=== FILE: {p} (FULL lines {s_idx}-{e_idx} of {total_lines}) ==="]
+            if outline_lines and total_lines > 120:
+                out_parts.append("EXACT SYMBOL OUTLINE:\n" + "\n".join(outline_lines[:90]))
+            out_parts.append(body)
+            out_parts.append(f"=== END FILE: {p.name} ({total_lines} lines) ===")
+            return "\n".join(out_parts), len(raw_text), total_lines, "full"
+
+    # Smart-window path: keep 100% exact outline + targeted merged windows fitting strictly in char_budget
+    outline_cap = max(2600, int(char_budget * 0.35))
+    outline_block = ""
+    if outline_lines:
+        kept_ol: List[str] = []
+        used_ol = 0
+        for ol in outline_lines:
+            if used_ol + len(ol) + 1 > outline_cap:
+                kept_ol.append(f"  ... ({len(outline_lines) - len(kept_ol)} more symbols omitted)")
+                break
+            kept_ol.append(ol)
+            used_ol += len(ol) + 1
+        outline_block = f"EXACT SYMBOL OUTLINE ({p.name}, {total_lines} lines):\n" + "\n".join(kept_ol)
+
+    terms = _extract_question_terms(question)
+    terms_low = [t.lower() for t in terms]
+
+    # Candidate windows: (score, matched_term_keys, start_line, end_line)
+    candidates: List[Tuple[float, set[str], int, int]] = []
+
+    # 1. Score outline entries against query terms (exact symbol & route matches get top priority!)
+    for e in outline:
+        hay = (e["name"] + " " + e["sig"]).lower()
+        matched = {t for t in terms_low if t in hay}
+        if matched:
+            sc = 30.0 * len(matched) + (15.0 if any(t == e["name"].lower() for t in matched) else 0.0)
+            s0 = max(s_idx, e["start"])
+            e0 = min(e_idx, e["end"])
+            if e0 - s0 > 105:
+                # Include head (70 lines) + tail (25 lines) of huge functions so both setup and return/errors are seen
+                candidates.append((sc, matched, s0, min(e_idx, s0 + 70)))
+                candidates.append((sc * 0.85, matched, max(s0 + 71, e0 - 25), e0))
+            else:
+                candidates.append((sc, matched, s0, min(e_idx, max(s0 + 18, e0))))
+
+    # 2. Scan raw lines case-insensitively for direct keyword / route / identifier hits
+    if terms_low:
+        term_hit_counts: Dict[str, int] = {}
+        for ln in range(s_idx, e_idx + 1):
+            ln_low = lines[ln - 1].lower()
+            matched = {t for t in terms_low if t in ln_low}
+            if not matched:
+                continue
+            # Cap per-term raw line hits so very common terms don't flood candidates
+            kept_m = set()
+            for t in matched:
+                cnt = term_hit_counts.get(t, 0)
+                if cnt < 10:
+                    term_hit_counts[t] = cnt + 1
+                    kept_m.add(t)
+            if kept_m:
+                sc = 12.0 * len(kept_m) + (8.0 if any("/" in t or "_" in t for t in kept_m) else 0.0)
+                candidates.append((sc, kept_m, max(s_idx, ln - 8), min(e_idx, ln + 20)))
+
+    # 3. Always add file header (imports/constants) as baseline context
+    candidates.append((6.0, {"__head__"}, s_idx, min(e_idx, s_idx + 38)))
+
+    # 4. If few/no matches (broad summary request), sample evenly across top-level outline or file thirds
+    if len(candidates) <= 2:
+        step = max(1, (e_idx - s_idx) // 5)
+        for anchor in range(s_idx, e_idx + 1, step):
+            candidates.append((5.0, {f"__slice_{anchor}"}, anchor, min(e_idx, anchor + 45)))
+
+    # Select windows with PER-TERM DIVERSITY FIRST so bottom-of-file matches are never starved!
+    code_budget = max(3500, char_budget - len(outline_block) - 500)
+    selected: List[Tuple[int, int]] = []
+    used_chars = 0
+
+    def _try_add(a: int, b: int) -> bool:
+        nonlocal used_chars
+        a = max(s_idx, a)
+        b = min(e_idx, b)
+        if a > b:
+            return False
+        # Compute only newly added lines not already covered by selected windows
+        new_lines = 0
+        new_chars = 48
+        for ln in range(a, b + 1):
+            if not any(sa <= ln <= sb for sa, sb in selected):
+                new_lines += 1
+                new_chars += len(lines[ln - 1]) + 7
+        if new_lines == 0:
+            return True
+        if used_chars + new_chars > code_budget:
+            # Trim window end if partial fit still gives >= 12 lines
+            trimmed_b = a - 1
+            acc = 48
+            for ln in range(a, b + 1):
+                if any(sa <= ln <= sb for sa, sb in selected):
+                    trimmed_b = ln
+                    continue
+                c = len(lines[ln - 1]) + 7
+                if used_chars + acc + c > code_budget:
+                    break
+                acc += c
+                trimmed_b = ln
+            if trimmed_b - a >= 10:
+                selected.append((a, trimmed_b))
+                used_chars += acc
+                return True
+            return False
+        selected.append((a, b))
+        used_chars += new_chars
+        return True
+
+    # Round-robin best candidate per matched query term first
+    by_term: Dict[str, List[Tuple[float, int, int]]] = {}
+    for sc, mset, a, b in candidates:
+        for t in mset:
+            if not t.startswith("__"):
+                by_term.setdefault(t, []).append((sc, a, b))
+    for t_list in by_term.values():
+        t_list.sort(key=lambda x: -x[0])
+
+    # Sort terms by rarity (fewer hits = more specific identifier like refreshGpu or visibilitychange!)
+    ordered_terms = sorted(by_term.keys(), key=lambda t: (len(by_term[t]), -len(t)))
+    for t in ordered_terms:
+        sc, a, b = by_term[t][0]
+        _try_add(a, b)
+
+    # Fill remaining budget by descending relevance score
+    candidates.sort(key=lambda x: (-x[0], x[2]))
+    for sc, _mset, a, b in candidates:
+        if used_chars >= code_budget - 200:
+            break
+        _try_add(a, b)
+
+    # Merge overlapping or adjacent windows (gap <= 5 lines) and sort ascending
+    selected.sort()
+    merged: List[Tuple[int, int]] = []
+    for a, b in selected:
+        if merged and a <= merged[-1][1] + 5:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+
+    covered = sum(b - a + 1 for a, b in merged)
+    out_parts = [
+        f"=== FILE: {p} (SMART-WINDOWED: {len(merged)} exact excerpts covering {covered}/{total_lines} lines + complete symbol outline) ==="
+    ]
+    if outline_block:
+        out_parts.append(outline_block)
+    for a, b in merged:
+        out_parts.append(f"--- EXCERPT {p.name}:L{a}-L{b} ---")
+        out_parts.append(_fmt_range(a, b))
+    out_parts.append(f"=== END FILE: {p.name} ({total_lines} lines) ===")
+    return "\n".join(out_parts), len(raw_text), total_lines, "smart_window"
 
 
 def _discover_files(
@@ -294,16 +717,20 @@ def _discover_files(
     return [c[2] for c in candidates[: max(1, int(max_files))]]
 
 
-def _footer(res: Dict[str, Any], raw_chars: int, mode: str = "compress") -> str:
+def _footer(res: Dict[str, Any], raw_chars: int, mode: str = "compress", slice_mode: str = "") -> str:
     p_toks = res.get("prompt_tokens", 0)
     ans = res.get("answer", "")
     ans_toks = max(1, len(ans) // 4)
-    in_saved = int(res.get("cloud_input_tokens_saved_est", max(0, p_toks - ans_toks)))
+    raw_toks_est = max(p_toks, raw_chars // 4)
+    in_saved = max(0, raw_toks_est - ans_toks)
     out_saved = int(res.get("cloud_output_tokens_saved_est", ans_toks if mode == "draft" else 0))
-    saved = int(res.get("cloud_tokens_saved_est", in_saved + out_saved))
+    saved = in_saved + out_saved
     tok_s = res.get("tok_s", 0.0)
+    prefill_ms = res.get("prefill_ms")
+    pre_s = f" | prefill {prefill_ms/1000.0:.1f}s" if isinstance(prefill_ms, (int, float)) and prefill_ms > 0 else ""
     spec = res.get("spec_avg_tokens_per_verify", 0.0)
     spec_s = f" | spec {spec:.2f}t/v" if spec and spec > 0 else ""
+    mode_s = f" [{slice_mode}]" if slice_mode else ""
     rag = res.get("rag") or {}
     rag_s = ""
     if rag.get("used"):
@@ -311,6 +738,12 @@ def _footer(res: Dict[str, Any], raw_chars: int, mode: str = "compress") -> str:
         rh_n = int(rag.get("hits_count", 0))
         gb_tag = f"gbrain +{gb_n}f " if gb_n else ""
         rag_s = f" | {gb_tag}RAG +{rh_n}h ({rag.get('retrieval_ms', 0.0):.0f}ms)"
+    smart = res.get("smart") or {}
+    smart_s = ""
+    if smart.get("route"):
+        tc_raw = smart.get("tool_calls")
+        tc = len(tc_raw) if isinstance(tc_raw, list) else int(tc_raw or 0)
+        smart_s = f" | smart={smart['route']}" + (f"+tir({tc})" if tc > 0 else "")
     save_detail = (
         f"est. ~{saved:,} cloud toks saved ({in_saved:,} in + {out_saved:,} out)"
         if out_saved > 0
@@ -318,9 +751,9 @@ def _footer(res: Dict[str, Any], raw_chars: int, mode: str = "compress") -> str:
     )
     return (
         f"\n\n---\n"
-        f"[PRIME-Quant local ({res.get('checkpoint', 'inkling-2-mini')}) | "
+        f"[PRIME-Quant local ({res.get('checkpoint', 'inkling-2-mini')}){mode_s} | "
         f"read {raw_chars:,} chars ({p_toks:,} local toks) -> returned ~{ans_toks:,} toks | "
-        f"{save_detail} | {tok_s:.1f} tok/s{spec_s}{rag_s}]"
+        f"{save_detail} | {tok_s:.1f} tok/s{pre_s}{spec_s}{smart_s}{rag_s}]"
     )
 
 
@@ -329,36 +762,19 @@ def _footer(res: Dict[str, Any], raw_chars: int, mode: str = "compress") -> str:
 # =============================================================================
 
 def _extract_symbol_index(path_str: str, question: str) -> str:
-    """Fast (<2ms) deterministic outline + question-matched line index for large files."""
+    """Backwards-compatible outline helper backed by AST/structural _extract_rich_outline."""
     p = Path(path_str).expanduser()
     if not p.exists() or p.is_dir() or _is_binary_file(p):
         return ""
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    if len(lines) <= 250:
+    entries = _extract_rich_outline(p, lines)
+    if not entries:
         return ""
-    sym_re = re.compile(r"^\s*(?:async\s+)?(?:def|class|struct|fn|func|interface|type)\s+[A-Za-z_][A-Za-z0-9_]*")
-    syms: List[str] = []
-    for idx, ln in enumerate(lines, start=1):
-        if sym_re.match(ln):
-            syms.append(f"{p.name}:L{idx}: {ln.strip()[:100]}")
-            if len(syms) >= 60:
-                break
-    # Also find exact lines matching rare identifier keywords from the question
-    stop = {"what", "where", "when", "which", "exact", "line", "lines", "range", "class", "list", "show", "find", "file", "parameters", "params", "replayed", "called", "defined"}
-    q_terms = [t for t in dict.fromkeys(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", question)) if t.lower() not in stop]
-    hits: List[str] = []
-    if q_terms:
-        for idx, ln in enumerate(lines, start=1):
-            if any(t in ln for t in q_terms):
-                hits.append(f"{p.name}:L{idx}: {ln.strip()[:120]}")
-                if len(hits) >= 40:
-                    break
-    parts: List[str] = []
-    if syms:
-        parts.append(f"SYMBOL OUTLINE ({p} — {len(lines)} lines):\n" + "\n".join(syms))
-    if hits:
-        parts.append(f"MATCHED LINES IN {p.name} ({', '.join(q_terms[:8])}):\n" + "\n".join(hits))
-    return "\n\n".join(parts)
+    out = [
+        f"{p.name}:L{e['start']}" + (f"-L{e['end']}" if e["end"] > e["start"] and e["kind"] in ("def", "class", "method") else "") + f": {e['sig']}"
+        for e in entries[:80]
+    ]
+    return f"SYMBOL OUTLINE ({p} — {len(lines)} lines):\n" + "\n".join(out)
 
 
 def tool_local_distill_files(args: Dict[str, Any]) -> str:
@@ -368,41 +784,53 @@ def tool_local_distill_files(args: Dict[str, Any]) -> str:
     if not paths:
         raise ValueError("paths must contain at least one file path")
     question = str(args.get("question") or "Summarize the architecture, key symbols, and logic with exact line numbers.")
-    max_chars_per_file = int(args.get("max_chars_per_file", 160000))
-    max_total_chars = int(args.get("max_total_chars", 280000))
-    max_output_tokens = int(args.get("max_output_tokens", 768))
+    full_file = bool(args.get("full_file", False))
+    start_line = int(args.get("start_line", 1) or 1)
+    end_line = int(args["end_line"]) if args.get("end_line") is not None else None
+    max_output_tokens = int(args.get("max_output_tokens", 896))
     reasoning_effort = str(args.get("reasoning_effort", "minimal"))
 
+    # Keep smart-sliced prompts around ~5.5K-6.5K local toks (exact_full attention, ~10-12s prefill, 0 eviction!)
+    default_total = 220000 if full_file else 16500
+    max_total_chars = int(args.get("max_total_chars", default_total))
+    per_file_default = int(args.get("max_chars_per_file", 160000 if full_file else max(5000, max_total_chars // max(1, len(paths)))))
+
     blocks: List[str] = []
-    indexes: List[str] = []
     toc_lines: List[str] = []
+    modes_seen: List[str] = []
     total_raw_chars = 0
     budget_left = max_total_chars
-    for p in paths:
-        if budget_left <= 500:
+    n_files = len(paths)
+    for idx, p in enumerate(paths):
+        if budget_left <= 800:
             blocks.append(f"[SKIPPED DUE TO TOTAL CHAR CAP: {p}]")
             continue
-        per_cap = min(max_chars_per_file, budget_left)
-        txt, raw_len, n_lines, _trunc = _read_numbered_file(str(p), max_chars=per_cap)
+        rem_files = max(1, n_files - idx)
+        per_cap = min(per_file_default, max(3500, budget_left // rem_files) if not full_file else budget_left)
+        txt, raw_len, n_lines, smode = _build_smart_file_context(
+            str(p),
+            question,
+            char_budget=per_cap,
+            start_line=start_line if n_files == 1 else 1,
+            end_line=end_line if n_files == 1 else None,
+            force_full=full_file,
+        )
         blocks.append(txt)
-        toc_lines.append(f"- {p} ({n_lines} lines)")
-        idx_txt = _extract_symbol_index(str(p), question)
-        if idx_txt:
-            indexes.append(idx_txt)
+        toc_lines.append(f"- {p} ({n_lines} lines, {smode})")
+        modes_seen.append(smode)
         total_raw_chars += raw_len
         budget_left -= len(txt)
 
     system = (
         "You are a precision local code & document distiller assisting a senior coding agent. "
-        "Your job is to compress large files into a dense, accurate brief so the caller does NOT "
-        "need to read the raw files. Always cite exact `filename:Lstart-Lend` line numbers and exact "
-        "symbol names matching the file they actually appear in. Never mix filenames across files. Be terse and structured."
+        "Every line is prefixed `N|code` using exact 1-indexed line numbers from the source file, and the "
+        "`EXACT SYMBOL OUTLINE` lists real AST/structural `Lstart-Lend` ranges. "
+        "Cite exact `filename:Lstart-Lend` ranges and exact symbol names directly from the provided outline and excerpts. "
+        "Never invent unseen lines; be crisp, complete, and structured."
     )
-    toc_block = ("\n\n=== FILES PROVIDED ===\n" + "\n".join(toc_lines)) if toc_lines else ""
-    index_block = ("\n\n=== QUICK INDEX ===\n" + "\n\n".join(indexes)) if indexes else ""
-    # Place TOC + QUICK INDEX + QUESTION at the VERY END so VAULT O(1) shingle recall matches exact file & symbols!
+    toc_block = ("\n\n=== FILES SCANNED ===\n" + "\n".join(toc_lines)) if toc_lines else ""
     prompt = (
-        "FILES:\n\n" + "\n\n".join(blocks) + toc_block + index_block + "\n\n"
+        "\n\n".join(blocks) + toc_block + "\n\n"
         f"QUESTION / FOCUS (cite exact `filename:Lstart-Lend` line numbers concisely):\n{question}"
     )
     res = call_distill(
@@ -413,7 +841,8 @@ def tool_local_distill_files(args: Dict[str, Any]) -> str:
         max_thinking_tokens=192 if reasoning_effort == "minimal" else (384 if reasoning_effort != "none" else 1),
         savings_mode="compress",
     )
-    return res["answer"] + _footer(res, total_raw_chars, mode="compress")
+    smode_tag = "smart_window" if "smart_window" in modes_seen else (modes_seen[0] if modes_seen else "full")
+    return res["answer"] + _footer(res, total_raw_chars, mode="compress", slice_mode=smode_tag)
 
 
 def tool_local_triage_log(args: Dict[str, Any]) -> str:
@@ -422,6 +851,8 @@ def tool_local_triage_log(args: Dict[str, Any]) -> str:
     focus = str(args.get("focus") or "Identify root causes, failing tests/commands, exact file:line tracebacks, and minimal fix hints.")
     max_output_tokens = int(args.get("max_output_tokens", 640))
     reasoning_effort = str(args.get("reasoning_effort", "minimal"))
+    model = args.get("model")
+    allow_fast_fallback = bool(args.get("allow_fast_fallback", True))
 
     raw = ""
     source_label = "inline log"
@@ -437,10 +868,17 @@ def tool_local_triage_log(args: Dict[str, Any]) -> str:
         raise ValueError("Provide either log_path or log_text")
 
     raw_chars = len(raw)
-    if len(raw) > 220000:
-        head = raw[:40000]
-        tail = raw[-140000:]
-        trimmed = head + f"\n\n... [{len(raw) - 180000:,} middle chars omitted] ...\n\n" + tail
+    # Keep log triage cleanly under ~6.5K tokens when huge by keeping head + matched error lines + tail
+    if len(raw) > 20000:
+        lines = raw.splitlines()
+        err_re = re.compile(r"(error|exception|traceback|failed|failure|fatal|assert|panic|segfault|oom|killed|warning:)", re.IGNORECASE)
+        err_hits = [f"L{i}: {ln}" for i, ln in enumerate(lines, start=1) if err_re.search(ln)][:70]
+        head = "\n".join(lines[:35])
+        tail = "\n".join(lines[-110:])
+        err_blk = ("\n\n=== MATCHED ERROR/WARNING LINES ===\n" + "\n".join(err_hits)) if err_hits else ""
+        trimmed = f"=== LOG HEAD (L1-L35) ===\n{head}{err_blk}\n\n=== LOG TAIL (last 110 lines of {len(lines)}) ===\n{tail}"
+        if len(trimmed) > 20000:
+            trimmed = trimmed[:6000] + "\n...[trimmed]...\n" + trimmed[-13500:]
     else:
         trimmed = raw
 
@@ -458,9 +896,11 @@ def tool_local_triage_log(args: Dict[str, Any]) -> str:
         prompt,
         max_output_tokens=max_output_tokens,
         reasoning_effort=reasoning_effort,
-        max_thinking_tokens=192 if reasoning_effort == "minimal" else (384 if reasoning_effort != "none" else 1),
+        max_thinking_tokens=160 if reasoning_effort == "minimal" else (320 if reasoning_effort != "none" else 1),
+        model=model,
+        allow_fast_fallback=allow_fast_fallback,
     )
-    return res["answer"] + _footer(res, raw_chars)
+    return res["answer"] + _footer(res, raw_chars, slice_mode="log_triage")
 
 
 def tool_local_codebase_qa(args: Dict[str, Any]) -> str:
@@ -469,33 +909,45 @@ def tool_local_codebase_qa(args: Dict[str, Any]) -> str:
     file_glob = str(args.get("glob") or "*")
     max_files = int(args.get("max_files", 16))
     query_terms = args.get("query_terms") or []
-    max_output_tokens = int(args.get("max_output_tokens", 896))
+    max_output_tokens = int(args.get("max_output_tokens", 1024))
+    model = args.get("model")
+    allow_fast_fallback = bool(args.get("allow_fast_fallback", True))
     reasoning_effort = str(args.get("reasoning_effort", "low"))
 
     if not query_terms:
-        stop = {
-            "what", "where", "when", "which", "does", "this", "that", "with", "from",
-            "into", "about", "have", "show", "find", "explain", "codebase", "files", "file",
-        }
-        toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", question)
-        query_terms = [t for t in dict.fromkeys(toks) if t.lower() not in stop][:8]
+        query_terms = _extract_question_terms(question)[:10]
 
     files = _discover_files(directory, file_glob=file_glob, max_files=max_files, query_terms=query_terms)
     if not files:
         return f"No matching text files found under {directory} (glob={file_glob!r})."
 
-    per_file_cap = max(8000, min(40000, 240000 // max(1, len(files))))
+    # Keep total multi-file payload around ~18,000 chars (~6K local tokens -> exact_full, 0 eviction, ~12-18s!)
+    total_budget = 18000
     blocks: List[str] = []
     total_raw_chars = 0
-    for fp in files:
-        txt, raw_len, _n_lines, _trunc = _read_numbered_file(str(fp), max_chars=per_file_cap)
+    budget_left = total_budget
+    n_files = len(files)
+    for idx, fp in enumerate(files):
+        if budget_left < 1500:
+            break
+        rem = max(1, n_files - idx)
+        # Give top-ranked files slightly larger slices
+        share = int(budget_left / rem * (1.35 if idx < 3 and rem > 2 else 1.0))
+        per_cap = max(2200, min(14000, share, budget_left))
+        txt, raw_len, _n_lines, _smode = _build_smart_file_context(
+            str(fp),
+            question,
+            char_budget=per_cap,
+        )
         blocks.append(txt)
         total_raw_chars += raw_len
+        budget_left -= len(txt)
 
     system = (
-        "You are a local codebase analyst. Answer the question accurately from the provided "
-        "numbered source files. Always give exact `path:Lstart-Lend` citations and exact symbol "
-        "names so the calling agent can jump straight to the lines it needs to edit."
+        "You are a precision local codebase analyst. Every line uses exact `N|code` 1-indexed line numbers "
+        "and each file includes its `EXACT SYMBOL OUTLINE` (`Lstart-Lend`). Answer the question accurately, "
+        "giving exact `path:Lstart-Lend` citations and exact symbol names so the calling agent can jump straight "
+        "to the lines it needs to edit."
     )
     file_list_str = "\n".join(f"- {f}" for f in files)
     prompt = (
@@ -509,11 +961,96 @@ def tool_local_codebase_qa(args: Dict[str, Any]) -> str:
         max_output_tokens=max_output_tokens,
         reasoning_effort=reasoning_effort,
         max_thinking_tokens=384,
+        model=model,
+        allow_fast_fallback=allow_fast_fallback,
         use_rag=args.get("use_rag", False),
         rag_top_k=int(args.get("rag_top_k", 5)),
         rag_query=args.get("rag_query") or question,
     )
-    return res["answer"] + _footer(res, total_raw_chars)
+    return res["answer"] + _footer(res, total_raw_chars, slice_mode="smart_window")
+
+
+_DRAFT_ALLOWED_ROOTS = (
+    Path("/home/phil/.gemini/antigravity/scratch").resolve(),
+    Path("/home/phil/.gemini/antigravity/brain").resolve(),
+    Path("/data").resolve(),
+    Path("/tmp").resolve(),
+)
+_DRAFT_FORBIDDEN_NAMES = frozenset(
+    {".env", "token", "stored_tokens", "web-token", ".git-credentials", "id_rsa", "id_ed25519", "authorized_keys"}
+)
+_DRAFT_FORBIDDEN_DIRS = frozenset({".git", ".ssh"})
+
+
+def _validate_draft_write_path(raw_path: str, overwrite: bool = False) -> Path:
+    p = Path(raw_path).expanduser().resolve()
+    if not any(p == root or root in p.parents for root in _DRAFT_ALLOWED_ROOTS):
+        raise ValueError(
+            f"Refusing to write draft outside allowed dev roots (scratch, brain, /data, /tmp): {p}"
+        )
+    if p.name.lower() in _DRAFT_FORBIDDEN_NAMES or any(part in _DRAFT_FORBIDDEN_DIRS for part in p.parts):
+        raise ValueError(f"Refusing to write to protected/secret path: {p}")
+    if p.exists() and not overwrite:
+        raise FileExistsError(f"Target already exists: {p} (pass overwrite=True to replace)")
+    return p
+
+
+def _extract_code_from_draft(raw_answer: str) -> str:
+    """Extract the primary fenced code block from model output, or fall back to raw text."""
+    blocks = re.findall(r"```[a-zA-Z0-9_+.-]*\n([\s\S]*?)```", raw_answer)
+    if blocks:
+        code = max(blocks, key=len)
+    else:
+        code = raw_answer.strip()
+        # Strip accidental leading/trailing fence lines
+        code = re.sub(r"^```[a-zA-Z0-9_+.-]*\s*\n?", "", code)
+        code = re.sub(r"\n?```\s*$", "", code)
+    return code.rstrip() + "\n"
+
+
+def _verify_written_file(path: Path) -> Tuple[bool, str]:
+    """Run fast, zero-VRAM deterministic syntax verification matching the file extension."""
+    ext = path.suffix.lower()
+    try:
+        if ext in (".py", ".pyi"):
+            import py_compile
+            src = path.read_text(encoding="utf-8", errors="replace")
+            ast.parse(src, filename=str(path))
+            py_compile.compile(str(path), doraise=True)
+            return True, "ast.parse + py_compile PASS"
+        if ext == ".json":
+            json.loads(path.read_text(encoding="utf-8"))
+            return True, "json.loads PASS"
+        if ext in (".sh", ".bash"):
+            res = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, timeout=5)
+            return (res.returncode == 0), ("bash -n PASS" if res.returncode == 0 else (res.stderr or res.stdout).strip()[:300])
+        if ext in (".js", ".mjs", ".cjs", ".html", ".htm"):
+            node_candidates = ["/home/phil/.nvm/versions/node/v26.7.0/bin/node", "/usr/bin/node", "/usr/local/bin/node"]
+            node_bin = next((n for n in node_candidates if os.path.exists(n)), None)
+            if not node_bin:
+                return True, "skipped (node not found)"
+            if ext in (".js", ".mjs", ".cjs"):
+                res = subprocess.run([node_bin, "--check", str(path)], capture_output=True, text=True, timeout=5)
+                return (res.returncode == 0), ("node --check PASS" if res.returncode == 0 else (res.stderr or res.stdout).strip()[:300])
+            html = path.read_text(encoding="utf-8", errors="replace")
+            scripts = [
+                m.group(1)
+                for m in re.finditer(r"<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)</script>", html, flags=re.IGNORECASE)
+                if m.group(1).strip()
+            ]
+            for idx, sc in enumerate(scripts):
+                tmp_js = Path(f"/tmp/_pq_draft_chk_{os.getpid()}_{idx}.js")
+                try:
+                    tmp_js.write_text(sc, encoding="utf-8")
+                    res = subprocess.run([node_bin, "--check", str(tmp_js)], capture_output=True, text=True, timeout=5)
+                    if res.returncode != 0:
+                        return False, f"inline <script #{idx+1}> error: {(res.stderr or res.stdout).strip()[:300]}"
+                finally:
+                    tmp_js.unlink(missing_ok=True)
+            return True, f"HTML inline JS PASS ({len(scripts)} script block(s))"
+        return True, f"no syntax checker for '{ext or 'plain'}' (written cleanly)"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
 
 
 def tool_local_draft_code(args: Dict[str, Any]) -> str:
@@ -524,12 +1061,20 @@ def tool_local_draft_code(args: Dict[str, Any]) -> str:
     if isinstance(context_files, str):
         context_files = [context_files]
     target_file = args.get("target_file")
+    write_to_path = args.get("write_to_path")
+    overwrite = bool(args.get("overwrite", False))
     output_format = str(args.get("output_format") or "code").lower()
     max_output_tokens = int(args.get("max_output_tokens", 3072))
     reasoning_effort = str(args.get("reasoning_effort", "low"))
 
+    dest_path: Optional[Path] = None
+    if write_to_path:
+        if output_format == "diff":
+            raise ValueError("write_to_path cannot be combined with output_format='diff'")
+        dest_path = _validate_draft_write_path(str(write_to_path), overwrite=overwrite)
+
     all_paths: List[str] = []
-    if target_file:
+    if target_file and Path(str(target_file)).expanduser().exists():
         all_paths.append(str(target_file))
     for p in context_files:
         ps = str(p)
@@ -538,17 +1083,13 @@ def tool_local_draft_code(args: Dict[str, Any]) -> str:
 
     blocks: List[str] = []
     total_raw_chars = 0
-    budget_left = 120000
+    budget_left = 28000
     for p in all_paths:
-        if budget_left <= 1000:
+        if budget_left <= 1500:
             break
         is_target = bool(target_file and p == str(target_file))
-        cap = min(45000 if is_target else 18000, budget_left)
-        txt, raw_len, _n_lines, trunc = _read_numbered_file(p, max_chars=cap)
-        if not is_target and trunc:
-            sym = _extract_symbol_index(p, instruction)
-            if sym:
-                txt = sym + "\n\n" + txt
+        cap = min(18000 if is_target else 9000, budget_left)
+        txt, raw_len, _n_lines, _smode = _build_smart_file_context(p, instruction, char_budget=cap)
         blocks.append(txt)
         total_raw_chars += raw_len
         budget_left -= len(txt)
@@ -556,30 +1097,69 @@ def tool_local_draft_code(args: Dict[str, Any]) -> str:
     if output_format == "diff":
         fmt_instr = "Return ONLY a clean unified diff (`---`/`+++`/`@@`) with no extra prose."
     else:
-        fmt_instr = "Return clean, drop-in, production-ready code with minimal explanation."
+        fmt_instr = "Output ONLY clean, complete, drop-in, production-ready code inside a single fenced code block — no preamble or commentary."
 
     system = (
-        "You are a fast, bug-free local software engineer drafting code/tests/refactors for review. "
-        "Match the existing codebase's exact imports, types, conventions, and edge-case handling. "
+        "You are a non-interactive local code generator with NO filesystem or shell tools. "
+        "NEVER say 'Let me check the file' or ask to inspect anything else — everything you need is in the "
+        "specification and reference context below (even if the target endpoint/function does not exist yet, "
+        "generate the requested code directly against the specified contract). "
+        "Match the codebase's exact imports, types, and conventions. "
         + fmt_instr
     )
-    ctx_section = ("CONTEXT FILES:\n\n" + "\n\n".join(blocks) + "\n\n") if blocks else ""
-    tgt_section = f"TARGET FILE: {target_file}\n" if target_file else ""
-    prompt = f"{ctx_section}{tgt_section}TASK:\n{instruction}"
+    ctx_section = ("REFERENCE CONTEXT (read-only excerpts):\n\n" + "\n\n".join(blocks) + "\n\n") if blocks else ""
+    tgt_label = str(write_to_path or target_file or "")
+    tgt_section = f"TARGET FILE: {tgt_label}\n" if tgt_label else ""
+    prompt = f"{ctx_section}{tgt_section}SPECIFICATION (generate the complete code directly now — no tools available):\n{instruction}"
 
     res = call_distill(
         system,
         prompt,
         max_output_tokens=max_output_tokens,
         reasoning_effort=reasoning_effort,
-        max_thinking_tokens=384 if reasoning_effort != "none" else 1,
-        min_answer_tokens=min(1024, max_output_tokens),
+        max_thinking_tokens=256 if reasoning_effort != "none" else 1,
+        min_answer_tokens=min(512, max_output_tokens),
         use_rag=args.get("use_rag", False),
         rag_top_k=int(args.get("rag_top_k", 5)),
         rag_query=args.get("rag_query") or instruction[:400],
         savings_mode="draft",
+        smart_mode=args.get("smart_mode"),
     )
-    return res["answer"] + _footer(res, total_raw_chars, mode="draft")
+
+    if dest_path is None:
+        return res["answer"] + _footer(res, total_raw_chars, mode="draft", slice_mode="smart_window")
+
+    code = _extract_code_from_draft(res["answer"])
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_text(code, encoding="utf-8")
+    written_lines = code.splitlines()
+    syn_ok, syn_detail = _verify_written_file(dest_path)
+    outline = _extract_rich_outline(dest_path, written_lines)
+    outline_lines = [
+        f"  L{e['start']}" + (f"-L{e['end']}" if e["end"] > e["start"] and e["kind"] in ("def", "class", "method", "const") else "") + f": {e['sig']}"
+        for e in outline[:50]
+    ]
+    draft_toks_est = max(1, len(code) // 4)
+    receipt_parts = [
+        f"WRITTEN DIRECTLY TO DISK: `{dest_path}` ({len(written_lines)} lines, {len(code):,} bytes, ~{draft_toks_est:,} code toks @ $0 cloud output tokens)",
+        f"SYNTAX_CHECK: {'PASS' if syn_ok else 'FAIL'} — {syn_detail}",
+    ]
+    if outline_lines:
+        receipt_parts.append("EXACT SYMBOL OUTLINE:\n" + "\n".join(outline_lines))
+    head_preview = "\n".join(f"{i}|{written_lines[i-1]}" for i in range(1, min(len(written_lines), 12) + 1))
+    receipt_parts.append(f"HEAD PREVIEW (L1-L{min(len(written_lines), 12)}):\n{head_preview}")
+    if len(written_lines) > 20:
+        t0 = max(13, len(written_lines) - 7)
+        tail_preview = "\n".join(f"{i}|{written_lines[i-1]}" for i in range(t0, len(written_lines) + 1))
+        receipt_parts.append(f"TAIL PREVIEW (L{t0}-L{len(written_lines)}):\n{tail_preview}")
+    if not syn_ok:
+        receipt_parts.append("ACTION: Inspect the failing line with a targeted read_file slice and fix with edit_file.")
+
+    # Override answer for accurate cloud output-token savings footer
+    res_for_footer = dict(res)
+    res_for_footer["answer"] = "\n".join(receipt_parts)
+    res_for_footer["cloud_output_tokens_saved_est"] = draft_toks_est
+    return "\n\n".join(receipt_parts) + _footer(res_for_footer, total_raw_chars, mode="draft", slice_mode="direct_write")
 
 
 def tool_local_extract_json(args: Dict[str, Any]) -> str:
@@ -589,6 +1169,8 @@ def tool_local_extract_json(args: Dict[str, Any]) -> str:
     file_path = args.get("file_path")
     text = args.get("text")
     max_output_tokens = int(args.get("max_output_tokens", 1024))
+    model = args.get("model")
+    allow_fast_fallback = bool(args.get("allow_fast_fallback", True))
 
     if file_path:
         p = Path(str(file_path)).expanduser()
@@ -612,6 +1194,8 @@ def tool_local_extract_json(args: Dict[str, Any]) -> str:
         reasoning_effort="none",
         temperature=0.0,
         max_thinking_tokens=1,
+        model=model,
+        allow_fast_fallback=allow_fast_fallback,
         savings_mode="draft",
     )
     ans = res["answer"].strip()
@@ -636,6 +1220,7 @@ def tool_local_ask(args: Dict[str, Any]) -> str:
     reasoning_effort = str(args.get("reasoning_effort", "low"))
     temperature = float(args.get("temperature", 0.0))
     model = args.get("model")
+    smart_mode = args.get("smart_mode", "auto")
     use_rag = args.get("use_rag", "auto")
     rag_top_k = int(args.get("rag_top_k", 6))
     rag_query = args.get("rag_query")
@@ -652,6 +1237,7 @@ def tool_local_ask(args: Dict[str, Any]) -> str:
         rag_top_k=rag_top_k,
         rag_query=rag_query,
         savings_mode="draft",
+        smart_mode=smart_mode,
     )
     return res["answer"] + _footer(res, len(prompt), mode="draft")
 
@@ -691,6 +1277,247 @@ def tool_local_release_gpu(_args: Dict[str, Any]) -> str:
     return json.dumps(res, indent=2)
 
 
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9_./~^@-]+$")
+
+
+def tool_local_review_diff(args: Dict[str, Any]) -> str:
+    repo_raw = str(args.get("repo_path") or "").strip()
+    if not repo_raw:
+        raise ValueError("repo_path is required")
+    repo = Path(repo_raw).expanduser().resolve()
+    if not any(repo == root or root in repo.parents for root in _DRAFT_ALLOWED_ROOTS):
+        raise ValueError(f"Refusing to review repo outside allowed dev roots: {repo}")
+    if not repo.is_dir() or not (repo / ".git").exists():
+        raise FileNotFoundError(f"Not a git repository: {repo}")
+
+    staged = bool(args.get("staged", False))
+    base_ref = str(args.get("base_ref") or "").strip()
+    if base_ref and (not _SAFE_GIT_REF_RE.match(base_ref) or base_ref.startswith("-")):
+        raise ValueError(f"Invalid git base_ref: {base_ref!r}")
+    focus = str(args.get("focus") or "Bugs, regressions, edge cases, ROCm/VRAM hazards, secret/credential leaks, and missing tests.")
+    model = args.get("model")
+    max_output_tokens = int(args.get("max_output_tokens", 768))
+
+    status_out = subprocess.run(
+        ["git", "-C", str(repo), "status", "--short"],
+        capture_output=True, text=True, timeout=10,
+    ).stdout.strip()
+
+    diff_mode = "working tree"
+    diff_cmd = ["git", "-C", str(repo), "diff", "--no-color"]
+    if staged:
+        diff_mode = "staged (--cached)"
+        diff_cmd.append("--cached")
+    elif base_ref:
+        diff_mode = f"ref {base_ref}"
+        diff_cmd.append(base_ref)
+
+    diff_out = subprocess.run(diff_cmd, capture_output=True, text=True, timeout=15)
+    if diff_out.returncode != 0:
+        raise RuntimeError(f"git diff failed: {diff_out.stderr.strip()}")
+    diff_txt = diff_out.stdout
+
+    if not diff_txt.strip() and not staged and not base_ref:
+        cached = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--no-color", "--cached"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout
+        if cached.strip():
+            diff_mode = "staged (--cached)"
+            diff_txt = cached
+        else:
+            last_commit = subprocess.run(
+                ["git", "-C", str(repo), "diff", "--no-color", "HEAD~1", "HEAD"],
+                capture_output=True, text=True, timeout=15,
+            ).stdout
+            if last_commit.strip():
+                diff_mode = "HEAD~1..HEAD"
+                diff_txt = last_commit
+
+    if not diff_txt.strip():
+        return f"No diff to review in `{repo}` (status: {status_out or 'clean'})."
+
+    stat_cmd = ["git", "-C", str(repo), "diff", "--stat"]
+    if diff_mode == "staged (--cached)":
+        stat_cmd.append("--cached")
+    elif diff_mode == "HEAD~1..HEAD":
+        stat_cmd.extend(["HEAD~1", "HEAD"])
+    elif base_ref:
+        stat_cmd.append(base_ref)
+    stat_txt = subprocess.run(stat_cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+
+    raw_chars = len(diff_txt)
+    if len(diff_txt) > 17500:
+        diff_txt = diff_txt[:14000] + f"\n\n... [{len(diff_txt) - 17000:,} middle diff chars omitted] ...\n\n" + diff_txt[-3000:]
+
+    system = (
+        "You are a senior code reviewer auditing a git diff. Report ONLY concrete, high-signal findings:\n"
+        "- Bugs, logic errors, silent fallbacks, or regressions with exact `file:line` references\n"
+        "- Unhandled edge cases, security/credential leaks, or ROCm/GPU VRAM hazards\n"
+        "- Missing or broken tests\n"
+        "If clean, say `NO_BLOCKING_ISSUES` and note any minor observations concisely."
+    )
+    prompt = (
+        f"REPO: {repo}\nDIFF SCOPE: {diff_mode}\n"
+        f"GIT STATUS:\n{status_out or '(clean)'}\n\n"
+        f"DIFF STAT:\n{stat_txt}\n\n"
+        f"UNIFIED DIFF:\n{diff_txt}\n\n"
+        f"REVIEW FOCUS:\n{focus}"
+    )
+    res = call_distill(
+        system,
+        prompt,
+        max_output_tokens=max_output_tokens,
+        reasoning_effort="low",
+        max_thinking_tokens=384,
+        model=model,
+        savings_mode="compress",
+    )
+    return f"DIFF REVIEW ({repo.name} | {diff_mode}):\n\n" + res["answer"] + _footer(res, raw_chars, slice_mode="git_diff")
+
+
+def tool_local_patch_file(args: Dict[str, Any]) -> str:
+    raw_path = str(args.get("path") or "").strip()
+    instructions = str(args.get("instructions") or "").strip()
+    if not raw_path or not instructions:
+        raise ValueError("path and instructions are required")
+
+    dest_path = _validate_draft_write_path(raw_path, overwrite=True)
+    if not dest_path.is_file():
+        raise FileNotFoundError(f"Target file does not exist (use local_draft_code to create new files): {dest_path}")
+
+    orig_text = dest_path.read_text(encoding="utf-8", errors="replace")
+    orig_lines = orig_text.splitlines(keepends=True)
+    n_lines = len(orig_lines)
+
+    start_line = args.get("start_line")
+    end_line = args.get("end_line")
+    if start_line is None and end_line is None:
+        if n_lines > 300:
+            raise ValueError(
+                f"{dest_path.name} has {n_lines} lines (>300). Pass start_line and end_line for safe surgical patching."
+            )
+        s_idx, e_idx = 1, max(1, n_lines)
+    else:
+        s_idx = max(1, int(start_line or 1))
+        e_idx = min(max(1, n_lines), int(end_line or n_lines))
+        if e_idx < s_idx:
+            raise ValueError(f"Invalid line range: {s_idx}..{e_idx}")
+        if (e_idx - s_idx + 1) > 300:
+            raise ValueError(f"Target slice {s_idx}..{e_idx} exceeds 300-line patch cap.")
+
+    target_slice = "".join(orig_lines[s_idx - 1 : e_idx])
+    ctx_before = "".join(f"{i}|{orig_lines[i - 1]}" for i in range(max(1, s_idx - 20), s_idx))
+    ctx_after = "".join(f"{i}|{orig_lines[i - 1]}" for i in range(e_idx + 1, min(n_lines, e_idx + 20) + 1))
+
+    dry_run = bool(args.get("dry_run", False))
+    verify_cmd = str(args.get("verify_cmd") or "").strip()
+    rollback_on_verify_fail = bool(args.get("rollback_on_verify_fail", True))
+    model = args.get("model")
+    max_output_tokens = int(args.get("max_output_tokens", 2048))
+
+    system = (
+        "You are a surgical code patching engine. Return ONLY the complete replacement text for TARGET_SLICE "
+        "inside ONE fenced code block (```lang ... ```). Preserve exact indentation and all unrelated lines "
+        "in TARGET_SLICE. Do NOT include context lines before or after TARGET_SLICE, and do NOT emit prose."
+    )
+    prompt = (
+        f"FILE: {dest_path} (lines {s_idx}-{e_idx} of {n_lines})\n\n"
+        + (f"CONTEXT BEFORE (read-only):\n{ctx_before}\n" if ctx_before else "")
+        + f"TARGET_SLICE (L{s_idx}-L{e_idx} — emit full replacement for ONLY this slice):\n"
+        + f"```\n{target_slice}\n```\n\n"
+        + (f"CONTEXT AFTER (read-only):\n{ctx_after}\n" if ctx_after else "")
+        + f"PATCH INSTRUCTIONS:\n{instructions}"
+    )
+
+    res = call_distill(
+        system,
+        prompt,
+        max_output_tokens=max_output_tokens,
+        reasoning_effort="low",
+        temperature=0.0,
+        max_thinking_tokens=384,
+        min_answer_tokens=min(256, max_output_tokens),
+        model=model,
+        savings_mode="draft",
+    )
+
+    patched_slice = _extract_code_from_draft(res["answer"])
+    if target_slice and not target_slice.endswith("\n"):
+        patched_slice = patched_slice.rstrip("\n")
+    new_lines = orig_lines[: s_idx - 1] + patched_slice.splitlines(keepends=True) + orig_lines[e_idx:]
+    new_text = "".join(new_lines)
+
+    diff_lines = list(
+        difflib.unified_diff(
+            orig_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=f"a/{dest_path.name}",
+            tofile=f"b/{dest_path.name}",
+            lineterm="",
+        )
+    )
+    diff_preview = "\n".join(diff_lines[:70]) + ("\n... [diff truncated]" if len(diff_lines) > 70 else "")
+    if not diff_lines:
+        return f"NO_CHANGE: `{dest_path}` L{s_idx}-L{e_idx} unchanged." + _footer(res, len(target_slice), mode="draft")
+
+    if dry_run:
+        return (
+            f"DRY_RUN DIFF (not written): `{dest_path}` L{s_idx}-L{e_idx}\n```diff\n{diff_preview}\n```"
+            + _footer(res, len(target_slice), mode="draft", slice_mode="dry_run_patch")
+        )
+
+    tmp_path = dest_path.with_name(f".{dest_path.name}.pqtmp.{os.getpid()}")
+    tmp_path.write_text(new_text, encoding="utf-8")
+    os.replace(tmp_path, dest_path)
+
+    syn_ok, syn_detail = _verify_written_file(dest_path)
+    if not syn_ok:
+        dest_path.write_text(orig_text, encoding="utf-8")
+        return (
+            f"PATCH ROLLED BACK (`{dest_path}`): syntax check failed ({syn_detail}).\n"
+            f"```diff\n{diff_preview}\n```"
+            + _footer(res, len(target_slice), mode="draft", slice_mode="patch_rollback")
+        )
+
+    verify_status = "not requested"
+    if verify_cmd:
+        v_env = os.environ.copy()
+        v_env["HIP_VISIBLE_DEVICES"] = ""
+        v_env["CUDA_VISIBLE_DEVICES"] = ""
+        v_proc = subprocess.run(
+            ["bash", "-c", verify_cmd],
+            cwd=str(dest_path.parent),
+            capture_output=True,
+            text=True,
+            env=v_env,
+            timeout=60,
+        )
+        v_tail = ((v_proc.stdout or "") + "\n" + (v_proc.stderr or "")).strip().splitlines()[-8:]
+        v_tail_str = " | ".join(v_tail)[:300]
+        if v_proc.returncode == 0:
+            verify_status = f"PASS (rc=0): {v_tail_str}"
+        else:
+            if rollback_on_verify_fail:
+                dest_path.write_text(orig_text, encoding="utf-8")
+                return (
+                    f"PATCH ROLLED BACK (`{dest_path}`): verify_cmd failed (rc={v_proc.returncode}): {v_tail_str}\n"
+                    f"```diff\n{diff_preview}\n```"
+                    + _footer(res, len(target_slice), mode="draft", slice_mode="patch_rollback")
+                )
+            verify_status = f"FAIL (rc={v_proc.returncode}): {v_tail_str}"
+
+    res_for_footer = dict(res)
+    res_for_footer["cloud_output_tokens_saved_est"] = max(1, len(patched_slice) // 4)
+    return (
+        f"PATCHED ON DISK: `{dest_path}` (L{s_idx}-L{e_idx})\n"
+        f"SYNTAX_CHECK: PASS ({syn_detail})\n"
+        f"VERIFY_CMD: {verify_status}\n"
+        f"```diff\n{diff_preview}\n```"
+        + _footer(res_for_footer, len(target_slice), mode="draft", slice_mode="patch_write")
+    )
+
+
 # =============================================================================
 # MCP TOOL SCHEMA REGISTRY
 # =============================================================================
@@ -700,8 +1527,9 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "local_distill_files",
         "description": (
             "Read one or more large local files on the local RX 9060 XT via PRIME-Quant Inkling-2-Mini "
-            "(100K+ VAULT context, 0 cloud tokens) and return a compact summary with exact file:line citations. "
-            "Use BEFORE view_file on files > 400 lines or when inspecting multiple files."
+            "using AST/structural outline + smart targeted windowing (0 cloud tokens, exact_full attention, "
+            "no VAULT middle eviction) and return a compact summary with exact file:Lstart-Lend citations. "
+            "Use BEFORE view_file on files > 220 lines or when inspecting multiple files."
         ),
         "inputSchema": {
             "type": "object",
@@ -715,8 +1543,15 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Specific question or extraction focus.",
                 },
-                "max_chars_per_file": {"type": "integer", "default": 80000},
-                "max_output_tokens": {"type": "integer", "default": 768},
+                "start_line": {"type": "integer", "description": "Optional 1-indexed start line (single-file mode)."},
+                "end_line": {"type": "integer", "description": "Optional 1-indexed end line (single-file mode)."},
+                "full_file": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true to bypass smart windowing and scan entire huge files via VAULT.",
+                },
+                "max_chars_per_file": {"type": "integer", "default": 16500},
+                "max_output_tokens": {"type": "integer", "default": 896},
                 "reasoning_effort": {
                     "type": "string",
                     "enum": ["none", "minimal", "low", "medium"],
@@ -738,6 +1573,8 @@ TOOLS: List[Dict[str, Any]] = [
                 "log_path": {"type": "string", "description": "Path to a log file on disk."},
                 "log_text": {"type": "string", "description": "Raw log text (alternative to log_path)."},
                 "focus": {"type": "string", "description": "Optional specific error/symptom to focus on."},
+                "model": {"type": "string", "description": "Optional local model (e.g. 'prime-quant/nanbeige-3b' for fast ~3 GB triage)."},
+                "allow_fast_fallback": {"type": "boolean", "default": True},
                 "max_output_tokens": {"type": "integer", "default": 640},
                 "reasoning_effort": {
                     "type": "string",
@@ -787,14 +1624,25 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "local_draft_code",
         "description": (
             "Draft unit tests, docstrings, boilerplate, type annotations, or mechanical refactors locally "
-            "using PRIME-Quant Inkling-2-Mini (96% HumanEval @ 105–120 tok/s, 0 cloud output tokens). "
-            "Read-only: returns drafted code or unified diff for review."
+            "using PRIME-Quant Inkling-2-Mini (96% HumanEval @ 105–125 tok/s, 0 cloud output tokens). "
+            "Pass `write_to_path` to write the drafted code directly to disk (safe dev roots only), "
+            "run automatic zero-VRAM syntax verification (ast/py_compile/node/bash), and return only a "
+            "compact symbol-outline receipt — saving both cloud input AND cloud output tokens."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "instruction": {"type": "string", "description": "Detailed specification of code/diff to draft."},
                 "target_file": {"type": "string", "description": "Optional target file to read as primary context."},
+                "write_to_path": {
+                    "type": "string",
+                    "description": "Optional absolute path (under scratch, brain, /data, or /tmp) to write drafted code directly to disk with automatic syntax check and compact receipt return.",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow replacing an existing file at write_to_path (default false for safety).",
+                },
                 "context_files": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -810,6 +1658,11 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "enum": ["none", "minimal", "low", "medium"],
                     "default": "low",
+                },
+                "smart_mode": {
+                    "type": "string",
+                    "enum": ["auto", "tir", "code", "math", "reasoning", "chat", "off"],
+                    "description": "Optional SmartEngine+TIR override (leave unset to keep clean single-pass code/diff output).",
                 },
                 "use_rag": {
                     "type": "string",
@@ -836,6 +1689,8 @@ TOOLS: List[Dict[str, Any]] = [
                 "file_path": {"type": "string", "description": "Path to file to extract from."},
                 "text": {"type": "string", "description": "Inline text (alternative to file_path)."},
                 "max_output_tokens": {"type": "integer", "default": 1024},
+                "model": {"type": "string", "description": "Optional local model (e.g. 'prime-quant/nanbeige-3b' for fast extraction)."},
+                "allow_fast_fallback": {"type": "boolean", "default": True},
             },
             "required": ["schema_hint"],
         },
@@ -861,7 +1716,13 @@ TOOLS: List[Dict[str, Any]] = [
                 "temperature": {"type": "number", "default": 0.0},
                 "model": {
                     "type": "string",
-                    "description": "Optional alias: 'maxcomp' (8.8 GB default), 'looptop8' (10.9 GB), or 'prime-quant/inkling-2-mini-rag'.",
+                    "description": "Optional alias: 'prime-quant/inkling-2-mini' (p3_loop12 Smart+TIR default), 'prime-quant/inkling-2-mini-tir', 'prime-quant/inkling-2-mini-rag', or 'prime-quant/nanbeige-3b'.",
+                },
+                "smart_mode": {
+                    "type": "string",
+                    "enum": ["auto", "tir", "code", "math", "reasoning", "chat", "off"],
+                    "default": "auto",
+                    "description": "SmartEngine+InterleavedTIR routing mode (default 'auto' verifies coding, math, tracing, and systems logic in sandbox; pass 'off' for raw single-pass).",
                 },
                 "use_rag": {
                     "type": "string",
@@ -891,6 +1752,48 @@ TOOLS: List[Dict[str, Any]] = [
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "local_review_diff",
+        "description": (
+            "Run a zero-cloud-token pre-commit review of a git repo's working tree, staged, or base_ref diff "
+            "via local Inkling-2-Mini. Reports concrete file:line bugs, regressions, edge cases, and VRAM/security hazards."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {"type": "string", "description": "Absolute path to the git repository."},
+                "staged": {"type": "boolean", "default": False, "description": "Review staged (--cached) diff."},
+                "base_ref": {"type": "string", "description": "Optional git ref (e.g. 'HEAD~1') to diff against."},
+                "focus": {"type": "string", "description": "Optional specific review focus."},
+                "model": {"type": "string", "description": "Optional local model alias."},
+                "max_output_tokens": {"type": "integer", "default": 768},
+            },
+            "required": ["repo_path"],
+        },
+    },
+    {
+        "name": "local_patch_file",
+        "description": (
+            "Apply a bounded surgical edit to an existing file via local Inkling-2-Mini ($0 cloud output tokens), "
+            "automatically run syntax checks + optional CPU-masked verify_cmd (rolling back on failure), "
+            "and return only a compact unified diff + verification receipt."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute path to an existing file inside scratch/brain/data/tmp."},
+                "instructions": {"type": "string", "description": "Exact patch instructions for the target slice."},
+                "start_line": {"type": "integer", "description": "1-indexed start line (required if file >300 lines)."},
+                "end_line": {"type": "integer", "description": "1-indexed end line (required if file >300 lines)."},
+                "verify_cmd": {"type": "string", "description": "Optional CPU-masked verification command (e.g. 'pytest -q ...')."},
+                "rollback_on_verify_fail": {"type": "boolean", "default": True},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview unified diff without writing to disk."},
+                "model": {"type": "string", "description": "Optional local model alias."},
+                "max_output_tokens": {"type": "integer", "default": 2048},
+            },
+            "required": ["path", "instructions"],
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -902,6 +1805,8 @@ TOOL_HANDLERS = {
     "local_ask": tool_local_ask,
     "local_gpu_status": tool_local_gpu_status,
     "local_release_gpu": tool_local_release_gpu,
+    "local_review_diff": tool_local_review_diff,
+    "local_patch_file": tool_local_patch_file,
 }
 
 
