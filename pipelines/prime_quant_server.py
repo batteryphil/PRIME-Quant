@@ -50,6 +50,10 @@ NANBEIGE43_CHECKPOINT = os.environ.get(
     "/data/prime_quant_models/nanbeige43_3b/nanbeige43_3b_p4_gptq.safetensors",
 )
 CHECKPOINT_ALIASES: Dict[str, str] = {
+    "prime-quant/inkling-2-mini-swarm": DEFAULT_CHECKPOINT,
+    "prime-quant/inkling-2-mini-swarm-rag": DEFAULT_CHECKPOINT,
+    "inkling-2-mini-swarm": DEFAULT_CHECKPOINT,
+    "inkling-2-mini-swarm-rag": DEFAULT_CHECKPOINT,
     "prime-quant/inkling-2-mini": DEFAULT_CHECKPOINT,
     "prime-quant/inkling-2-mini-rag": DEFAULT_CHECKPOINT,
     "prime-quant/inkling-2-mini-smart": DEFAULT_CHECKPOINT,
@@ -95,6 +99,10 @@ DEFAULT_MODEL_ALIASES = frozenset(
     {
         "",
         "default",
+        "prime-quant/inkling-2-mini-swarm",
+        "prime-quant/inkling-2-mini-swarm-rag",
+        "inkling-2-mini-swarm",
+        "inkling-2-mini-swarm-rag",
         "prime-quant/inkling-2-mini",
         "prime-quant/inkling-2-mini-rag",
         "prime-quant/inkling-2-mini-smart",
@@ -364,6 +372,16 @@ def is_default_inkling_model(model: Optional[str]) -> bool:
 def is_smart_inkling_model(model: Optional[str]) -> bool:
     m = (model or "").strip().lower()
     return m.endswith("-smart") or m.endswith("-smart-rag") or m.endswith("-tir") or m.endswith("-tir-rag")
+
+
+def is_swarm_inkling_model(model: Optional[str]) -> bool:
+    m = (model or "").strip().lower()
+    return m in (
+        "prime-quant/inkling-2-mini-swarm",
+        "prime-quant/inkling-2-mini-swarm-rag",
+        "inkling-2-mini-swarm",
+        "inkling-2-mini-swarm-rag",
+    ) or m.endswith("-swarm") or m.endswith("-swarm-rag")
 
 
 def required_free_vram_mb(checkpoint: str) -> float:
@@ -728,6 +746,20 @@ def _run_worker(args: argparse.Namespace) -> None:
             speculative=not args.no_speculative,
             hip_kernels=not args.no_hip_kernels,
         )
+        native_delta_path = getattr(args, "native_delta", None)
+        native_delta_scale = float(getattr(args, "native_delta_scale", 1.0))
+        native_delta_active = False
+        if native_delta_path and os.path.exists(native_delta_path):
+            try:
+                from inkling_native_tune import apply_native_delta
+                apply_native_delta(native_delta_path, model, scale=native_delta_scale)
+                native_delta_active = True
+                print(
+                    f"[worker] Applied native delta (scale={native_delta_scale}) from {native_delta_path}",
+                    flush=True,
+                )
+            except Exception as e:
+                print(f"[worker warning] Failed to apply native delta: {e}", flush=True)
         router_delta_path = os.environ.get("INKLING_ROUTER_DELTA_PATH", "").strip()
         if router_delta_path and os.path.exists(router_delta_path):
             try:
@@ -736,6 +768,27 @@ def _run_worker(args: argparse.Namespace) -> None:
                 print(f"[worker] Applied native router+msg delta from {router_delta_path}", flush=True)
             except Exception as e:
                 print(f"[worker warning] Failed to apply router delta: {e}", flush=True)
+        eagle_drafter_path = getattr(args, "eagle_drafter", None)
+        eagle_drafter_active = None
+        if eagle_drafter_path and os.path.exists(eagle_drafter_path):
+            try:
+                from inkling_eagle3 import load_eagle3_runtime
+                from prime_quant.hip_rdna4 import get_hip_rdna4_ext
+                e_rt, e_meta = load_eagle3_runtime(
+                    eagle_drafter_path,
+                    model,
+                    hip_ext=None if args.no_hip_kernels else get_hip_rdna4_ext(),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                engine.eagle_drafter = e_rt
+                eagle_drafter_active = os.path.basename(eagle_drafter_path)
+                print(
+                    f"[worker] EAGLE-3 lossless draft head active from {eagle_drafter_path} (meta={e_meta})",
+                    flush=True,
+                )
+            except Exception as e:
+                print(f"[worker warning] Failed to attach EAGLE-3 draft head: {e}", flush=True)
         engine._warmup_compile(need_vault=False)
         torch.cuda.synchronize()
         load_sec = time.time() - t0
@@ -747,6 +800,9 @@ def _run_worker(args: argparse.Namespace) -> None:
                 "checkpoint": args.checkpoint,
                 "kan_bridge": kan_active,
                 "kan_scale": kan_scale if kan_active else None,
+                "native_delta": os.path.basename(native_delta_path) if native_delta_active else None,
+                "native_delta_scale": native_delta_scale if native_delta_active else None,
+                "eagle_drafter": eagle_drafter_active,
                 "resident_vram_mb": round(float(load_stats.get("resident_vram_mb", 0.0)), 1),
                 "vram_allocated_mb": round(torch.cuda.memory_allocated() / 1e6, 1),
                 "vram_reserved_mb": round(torch.cuda.memory_reserved() / 1e6, 1),
@@ -870,6 +926,9 @@ class GPUWorkerManager:
         kan_bridge: Optional[str] = "/data/prime_quant_models/inkling2_kan_bridge_reasoning.pt",
         kan_scale: float = 0.75,
         no_kan_bridge: bool = False,
+        native_delta: Optional[str] = None,
+        native_delta_scale: float = 1.0,
+        eagle_drafter: Optional[str] = None,
         nanbeige_dir: str = NANBEIGE43_DIR,
     ):
         self.src_model = src_model
@@ -886,6 +945,12 @@ class GPUWorkerManager:
         self.kan_bridge = kan_bridge
         self.kan_scale = float(kan_scale)
         self.no_kan_bridge = bool(no_kan_bridge)
+        self.native_delta = native_delta
+        self.native_delta_scale = float(native_delta_scale)
+        self.eagle_drafter = eagle_drafter
+        self._native_delta_active: Optional[str] = None
+        self._native_delta_scale_active: Optional[float] = None
+        self._eagle_drafter_active: Optional[str] = None
         self._kan_bridge_active = False
         self._kan_scale: Optional[float] = float(kan_scale)
 
@@ -1094,6 +1159,10 @@ class GPUWorkerManager:
             cmd.append("--no-kan-bridge")
         elif self.kan_bridge:
             cmd.extend(["--kan-bridge", self.kan_bridge, "--kan-scale", str(self.kan_scale)])
+        if self.native_delta:
+            cmd.extend(["--native-delta", self.native_delta, "--native-delta-scale", str(self.native_delta_scale)])
+        if self.eagle_drafter:
+            cmd.extend(["--eagle-drafter", self.eagle_drafter])
 
         log_fp = open(WORKER_LOG_PATH, "a", encoding="utf-8")
         try:
@@ -1144,6 +1213,13 @@ class GPUWorkerManager:
         self._vram_reserved_mb = float(ready_msg.get("vram_reserved_mb", 0.0))
         self._kan_bridge_active = bool(ready_msg.get("kan_bridge", False))
         self._kan_scale = float(ready_msg.get("kan_scale", self.kan_scale)) if self._kan_bridge_active else None
+        self._native_delta_active = ready_msg.get("native_delta")
+        self._native_delta_scale_active = (
+            float(ready_msg.get("native_delta_scale", self.native_delta_scale))
+            if self._native_delta_active
+            else None
+        )
+        self._eagle_drafter_active = ready_msg.get("eagle_drafter")
         self._last_used_mono = time.monotonic()
         return selected_ckpt
 
@@ -1171,6 +1247,9 @@ class GPUWorkerManager:
             "default_checkpoint": os.path.basename(self.default_checkpoint),
             "kan_bridge": self._kan_bridge_active if loaded else False,
             "kan_scale": self._kan_scale if loaded and self._kan_bridge_active else None,
+            "native_delta": self._native_delta_active if loaded else None,
+            "native_delta_scale": self._native_delta_scale_active if loaded and self._native_delta_active else None,
+            "eagle_drafter": self._eagle_drafter_active if loaded else None,
             "load_sec": self._load_sec if loaded else None,
             "vram_allocated_mb": self._vram_allocated_mb if loaded else 0.0,
             "vram_reserved_mb": self._vram_reserved_mb if loaded else 0.0,
@@ -1362,7 +1441,7 @@ try:
 
     class ChatCompletionRequest(BaseModel):
         model_config = ConfigDict(extra="allow")
-        model: str = "prime-quant/inkling-2-mini"
+        model: str = "prime-quant/inkling-2-mini-swarm"
         messages: List[ChatMessage]
         max_tokens: Optional[int] = None
         max_completion_tokens: Optional[int] = None
@@ -1386,7 +1465,12 @@ try:
         include_reasoning: bool = True
         force_gpu: bool = False
         allow_fast_fallback: bool = False
-        smart_mode: Optional[str] = None  # None | "auto" | "code" | "math" | "reasoning" | "chat" | "off"
+        smart_mode: Optional[str] = None  # None | "auto" | "swarm" | "code" | "math" | "reasoning" | "chat" | "off"
+        # SmolSwarm 4-agent collaboration extensions (0 MB extra VRAM)
+        swarm_agents: int = 4
+        swarm_max_rounds: int = 4
+        swarm_timeout: float = 0.0
+        swarm_workspace: Optional[str] = None
         # Cross-Conversation RAG extensions (0 MB VRAM CPU ONNX + FTS5)
         use_rag: Any = False  # False | True | "auto"
         rag_top_k: int = 6
@@ -1413,7 +1497,12 @@ try:
         force_gpu: bool = False
         allow_fast_fallback: bool = True
         savings_mode: str = "compress"  # "compress" | "draft" | "chat_offload"
-        smart_mode: Optional[str] = None  # None | "auto" | "tir" | "code" | "math" | "reasoning" | "chat" | "off"
+        smart_mode: Optional[str] = None  # None | "auto" | "swarm" | "tir" | "code" | "math" | "reasoning" | "chat" | "off"
+        # SmolSwarm 4-agent collaboration extensions (0 MB extra VRAM)
+        swarm_agents: int = 4
+        swarm_max_rounds: int = 4
+        swarm_timeout: float = 0.0
+        swarm_workspace: Optional[str] = None
         # Cross-Conversation RAG extensions
         use_rag: Any = False  # False | True | "auto"
         rag_top_k: int = 6
@@ -1761,6 +1850,8 @@ def create_app(manager: GPUWorkerManager):
         created = int(manager.started_at)
         models = []
         for mid in (
+            "prime-quant/inkling-2-mini-swarm",
+            "prime-quant/inkling-2-mini-swarm-rag",
             "prime-quant/inkling-2-mini",
             "prime-quant/inkling-2-mini-rag",
             "prime-quant/inkling-2-mini-smart",
@@ -1913,6 +2004,114 @@ def create_app(manager: GPUWorkerManager):
 
         return smart_answer, adapter, dict(adapter.last_res), dict(smart_eng.last_trace)
 
+    async def _run_swarm_engine(
+        *,
+        task_prompt: str,
+        model: Optional[str],
+        eff: str,
+        max_toks: int,
+        req_think_cap: int,
+        repeat_penalty: float,
+        presence_penalty: float,
+        force_gpu: bool,
+        allow_fast_fallback: bool,
+        savings_mode: str,
+        swarm_agents: int = 4,
+        swarm_max_rounds: int = 4,
+        swarm_timeout: float = 0.0,
+        swarm_workspace: Optional[str] = None,
+        seed: Optional[int] = None,
+    ) -> tuple[Dict[str, Any], Dict[str, Any]]:
+        _this_dir = os.path.dirname(os.path.abspath(__file__))
+        if _this_dir not in sys.path:
+            sys.path.insert(0, _this_dir)
+        from inkling_swarm import SmolSwarmRunner, build_agent_specs, make_workspace_executor
+
+        last_res_box: List[Dict[str, Any]] = [{}]
+        base_model_solo = "prime-quant/inkling-2-mini"
+
+        def _chat_fn(_base_url: str, _api_key: str, payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+            raw_p_msgs = [ChatMessage(**m) for m in (payload.get("messages") or []) if isinstance(m, dict)]
+            p_msgs = _normalize_messages(raw_p_msgs)
+            p_tools = payload.get("tools") or None
+            p_max = int(payload.get("max_tokens") or max_toks or 2048)
+            p_eff = str(payload.get("reasoning_effort") or eff or "minimal")
+            p_think = int(payload.get("max_thinking_tokens") if payload.get("max_thinking_tokens") is not None else req_think_cap)
+            _, tc_cap, tot_bud, m_ans = _resolve_budgets(p_max, p_eff, p_think, 0)
+            r = manager.generate(
+                p_msgs,
+                model=base_model_solo,
+                max_new_tokens=tot_bud,
+                reasoning_effort=p_eff,
+                temperature=float(payload.get("temperature", 0.0)),
+                top_p=float(payload.get("top_p", 1.0)),
+                top_k=int(payload.get("top_k", 0)),
+                min_p=float(payload.get("min_p", 0.0)),
+                repeat_penalty=float(repeat_penalty),
+                presence_penalty=float(presence_penalty),
+                max_thinking_tokens=tc_cap,
+                min_answer_tokens=m_ans,
+                seed=payload.get("seed", seed),
+                tools=p_tools,
+                force=force_gpu,
+                allow_fast_fallback=allow_fast_fallback,
+                track_cloud_savings=True,
+                savings_mode=savings_mode,
+            )
+            last_res_box[0] = r
+            st = r.get("stats") or {}
+            p_toks = int(st.get("prompt_tokens", 0))
+            c_toks = int(r.get("n_tokens", 0))
+            tcs = r.get("tool_calls") or []
+            ans = r.get("answer", "")
+            thk = r.get("thinking", "")
+            msg_obj: Dict[str, Any] = {
+                "role": "assistant",
+                "content": ans if ans else (None if tcs else ""),
+            }
+            if thk:
+                msg_obj["reasoning_content"] = thk
+            if tcs:
+                msg_obj["tool_calls"] = tcs
+            fr = "tool_calls" if tcs else ("stop" if st.get("finish_reason") == "stop" else "length")
+            return {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": base_model_solo,
+                "choices": [{"index": 0, "message": msg_obj, "finish_reason": fr}],
+                "usage": {
+                    "prompt_tokens": p_toks,
+                    "completion_tokens": c_toks,
+                    "total_tokens": p_toks + c_toks,
+                },
+            }
+
+        ws_exec = None
+        ws_dir = None
+        domain = "reasoning"
+        if swarm_workspace:
+            ws_dir = os.path.abspath(os.path.expanduser(str(swarm_workspace)))
+            ws_exec = make_workspace_executor(ws_dir)
+            domain = "workspace"
+
+        runner = SmolSwarmRunner(
+            domain=domain,
+            model=base_model_solo,
+            reasoning_effort=eff,
+            max_thinking_tokens=req_think_cap if req_think_cap > 0 else 1024,
+            max_tokens=max(256, int(max_toks or 2048)),
+            smart_mode="off",
+            task_timeout=float(swarm_timeout),
+            max_rounds=max(1, int(swarm_max_rounds)),
+            agents=build_agent_specs(n_agents=max(1, min(4, int(swarm_agents)))),
+            exec_workspace_tool=ws_exec,
+            chat_fn=_chat_fn,
+            workdir=ws_dir,
+        )
+        sw = await asyncio.to_thread(runner.run, task_prompt)
+        return sw, last_res_box[0]
+
     @app.post("/distill")
     async def distill(req: DistillRequest) -> Dict[str, Any]:
         messages: List[Dict[str, str]] = []
@@ -1950,6 +2149,69 @@ def create_app(manager: GPUWorkerManager):
         from inkling_smart_engine import classify_smart_route
 
         req_smart_mode = (req.smart_mode or "").strip().lower()
+        use_swarm = (
+            is_swarm_inkling_model(req.model) or req_smart_mode == "swarm"
+        )
+        if use_swarm:
+            prompt_parts: List[str] = []
+            for m in messages[:-1]:
+                mc = str(m.get("content") or "").strip()
+                if mc:
+                    prompt_parts.append(f"[{m.get('role', 'system').upper()}]\n{mc}")
+            prompt_parts.append(req.prompt)
+            sw_prompt = "\n\n".join(prompt_parts)
+            sw, last_res = await _run_swarm_engine(
+                task_prompt=sw_prompt,
+                model=req.model,
+                eff=eff,
+                max_toks=int(req.max_output_tokens),
+                req_think_cap=int(req.max_thinking_tokens),
+                repeat_penalty=float(req.repeat_penalty),
+                presence_penalty=0.0,
+                force_gpu=req.force_gpu,
+                allow_fast_fallback=req.allow_fast_fallback,
+                savings_mode=req.savings_mode,
+                swarm_agents=int(req.swarm_agents),
+                swarm_max_rounds=int(req.swarm_max_rounds),
+                swarm_timeout=float(req.swarm_timeout),
+                swarm_workspace=req.swarm_workspace,
+                seed=42,
+            )
+            stats = last_res.get("stats") or {}
+            cleaned_answer = _trim_tail_repetition(sw.get("final_answer") or "")
+            p_toks = int(sw.get("prompt_tokens", 0))
+            c_toks = int(sw.get("completion_tokens", 0))
+            out_payload: Dict[str, Any] = {
+                "ok": True,
+                "answer": cleaned_answer,
+                "thinking": last_res.get("thinking", ""),
+                "prompt_tokens": p_toks,
+                "output_tokens": c_toks,
+                "tok_s": last_res.get("tok_s", 0.0),
+                "prefill_ms": last_res.get("prefill_ms", 0.0),
+                "finish_reason": "length" if sw.get("timed_out") else "stop",
+                "cloud_input_tokens_saved_est": p_toks,
+                "cloud_output_tokens_saved_est": c_toks,
+                "cloud_tokens_saved_est": p_toks + c_toks,
+                "checkpoint": last_res.get("checkpoint"),
+                "arch": last_res.get("arch"),
+                "downshifted_from": last_res.get("downshifted_from"),
+                "swarm": {
+                    "agents": int(req.swarm_agents),
+                    "domain": sw.get("domain"),
+                    "completed": sw.get("completed", False),
+                    "timed_out": sw.get("timed_out", False),
+                    "rounds": sw.get("rounds", 0),
+                    "total_turns": sw.get("total_turns", 0),
+                    "tool_calls_total": sw.get("tool_calls_total", 0),
+                    "board_messages": len(sw.get("board_messages") or []),
+                    "wall_sec": sw.get("wall_sec", 0.0),
+                },
+            }
+            if rag_meta is not None:
+                out_payload["rag"] = rag_meta
+            return out_payload
+
         sys_lower = req.system.lower()
         is_strict_format = any(
             tok in sys_lower
@@ -2116,6 +2378,92 @@ def create_app(manager: GPUWorkerManager):
         prefix_msgs = msgs[:last_user_idx]
         user_prompt = str(msgs[last_user_idx].get("content") or "") if msgs else ""
         req_smart_mode = (req.smart_mode or "").strip().lower()
+        use_swarm = (
+            (not req.tools)
+            and (getattr(req, "response_format", None) is None)
+            and (req_smart_mode != "off")
+            and (is_swarm_inkling_model(req.model) or req_smart_mode == "swarm")
+        )
+        if use_swarm:
+            if len(msgs) == 1:
+                sw_prompt = str(msgs[0].get("content") or "")
+            else:
+                sw_parts = []
+                for m in msgs:
+                    mc = str(m.get("content") or "").strip()
+                    if mc:
+                        sw_parts.append(f"[{m.get('role', 'user').upper()}]\n{mc}")
+                sw_prompt = "\n\n".join(sw_parts)
+            sw, last_res = await _run_swarm_engine(
+                task_prompt=sw_prompt,
+                model=req.model,
+                eff=eff,
+                max_toks=int(max_toks),
+                req_think_cap=int(req.max_thinking_tokens),
+                repeat_penalty=float(req.repeat_penalty),
+                presence_penalty=float(req.presence_penalty),
+                force_gpu=req.force_gpu,
+                allow_fast_fallback=req.allow_fast_fallback,
+                savings_mode="chat_offload",
+                swarm_agents=int(req.swarm_agents),
+                swarm_max_rounds=int(req.swarm_max_rounds),
+                swarm_timeout=float(req.swarm_timeout),
+                swarm_workspace=req.swarm_workspace,
+                seed=req.seed,
+            )
+            sw_answer = sw.get("final_answer") or ""
+            p_toks = int(sw.get("prompt_tokens", 0))
+            c_toks = int(sw.get("completion_tokens", 0))
+            fr = "length" if sw.get("timed_out") else "stop"
+            swarm_meta = {
+                "agents": int(req.swarm_agents),
+                "domain": sw.get("domain"),
+                "completed": sw.get("completed", False),
+                "timed_out": sw.get("timed_out", False),
+                "rounds": sw.get("rounds", 0),
+                "total_turns": sw.get("total_turns", 0),
+                "tool_calls_total": sw.get("tool_calls_total", 0),
+                "board_messages": len(sw.get("board_messages") or []),
+                "wall_sec": sw.get("wall_sec", 0.0),
+            }
+            if req.stream:
+                async def _swarm_sse():
+                    yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model, 'choices': [{'index': 0, 'delta': {'content': sw_answer}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': fr}], 'usage': {'prompt_tokens': p_toks, 'completion_tokens': c_toks, 'total_tokens': p_toks + c_toks}}, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(
+                    _swarm_sse(),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+
+            pq_meta: Dict[str, Any] = {
+                "checkpoint": last_res.get("checkpoint"),
+                "arch": last_res.get("arch"),
+                "downshifted_from": last_res.get("downshifted_from"),
+                "tok_s": last_res.get("tok_s"),
+                "prefill_ms": last_res.get("prefill_ms"),
+                "swarm": swarm_meta,
+            }
+            if rag_meta is not None:
+                pq_meta["rag"] = rag_meta
+
+            return {
+                "id": comp_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": req.model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": sw_answer}, "finish_reason": fr}],
+                "usage": {
+                    "prompt_tokens": p_toks,
+                    "completion_tokens": c_toks,
+                    "total_tokens": p_toks + c_toks,
+                },
+                "prime_quant": pq_meta,
+            }
+
         default_route_guess = (
             classify_smart_route(user_prompt)
             if (has_user_msg and is_default_inkling_model(req.model) and len(user_prompt) <= 2400)
@@ -2440,6 +2788,9 @@ def main() -> None:
     )
     ap.add_argument("--kan-scale", type=float, default=0.75, help="FastKAN recurrence injection alpha scale (default 0.75)")
     ap.add_argument("--no-kan-bridge", action="store_true", help="Disable FastKAN recurrence bridge")
+    ap.add_argument("--native-delta", type=str, default=None, help="Optional BF16 native parameter delta (.pt) to merge at worker startup")
+    ap.add_argument("--native-delta-scale", type=float, default=1.0, help="Scale multiplier for --native-delta (default 1.0)")
+    ap.add_argument("--eagle-drafter", type=str, default=None, help="Optional EAGLE-3 lossless draft head checkpoint (.pt)")
     args = ap.parse_args()
 
     if args.worker:
@@ -2462,6 +2813,9 @@ def main() -> None:
         kan_bridge=args.kan_bridge,
         kan_scale=args.kan_scale,
         no_kan_bridge=args.no_kan_bridge,
+        native_delta=args.native_delta,
+        native_delta_scale=args.native_delta_scale,
+        eagle_drafter=args.eagle_drafter,
         nanbeige_dir=args.nanbeige_dir,
     )
 

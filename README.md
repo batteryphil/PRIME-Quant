@@ -65,7 +65,7 @@ All benchmarks below were measured on an **AMD Radeon RX 9060 XT (`16 GB` GDDR6,
 | **`shadowless_p2`** (**0 FP32 master**) | **`2.1527`** | **`8.61`** | **`0.00004`** | **`21.54 MB`** (`4.76x`) | **`2.52`** | **`5.84 MB`** | `76.3k tok/s` | `+49.9% / -50.1%` |
 
 ### D. 3-Pass Looped Multimodal MoE — `Inkling-2-Mini` (`26.4B` / `5.4B` Active, `99.85%` Quantized, `100%` on 16 GB GPU)
-- **Public HuggingFace Showcase:** [`batteryphil/Inkling-2-Mini-PRIME-Quant`](https://huggingface.co/batteryphil/Inkling-2-Mini-PRIME-Quant) *(Apache-2.0 upstream)*
+- **Public HuggingFace Showcases:** [`batteryphil/Inkling-2-Mini-PRIME-Quant`](https://huggingface.co/batteryphil/Inkling-2-Mini-PRIME-Quant) *(solo)* & [`batteryphil/Inkling-2-Mini-Swarm-PRIME-Quant`](https://huggingface.co/batteryphil/Inkling-2-Mini-Swarm-PRIME-Quant) *(4-agent SmolSwarm off 1 GPU copy, `--delta base` default)* *(Apache-2.0 upstream)*
 - **Setup:** Thinking Machines' `Inkling-2-Mini` (`24` physical layers, `3x`-looped middle core `L6..17` = `48` logical passes, `128` top-8 experts/layer, `23`-layer ViT; `52.8 GB` BF16 / `20.16 GB` official NVFP4+MXFP8) compressed with [`pipelines/quantize_inkling2_p2.py`](pipelines/quantize_inkling2_p2.py) and executed 100% resident on an **RX 9060 XT (`16 GB`)** via pure-Triton L0-LUT `P2_G32`/`P4_G32` GEMV + parallel-K FP32 MoE + fused Inkling-2 decode kernels ([`pipelines/inkling2_kernels.py`](pipelines/inkling2_kernels.py)) + single-HIP-graph runner ([`pipelines/chat_inkling2_p2.py`](pipelines/chat_inkling2_p2.py)). Only `0.15%` (`124.6 MB`: rank-64 `message_gate`, MoE routers, short-conv/sink/norms) stays BF16/FP32.
 
 | Variant | Size / VRAM | Compression vs BF16 | Mean KLD (`1,849` toks) | Top-1 Agree (Overall / Python / C++) | Decode (`4K` / `16K` ctx) | Adversarial 15-Test DAG Arena |
@@ -74,6 +74,7 @@ All benchmarks below were measured on an **AMD Radeon RX 9060 XT (`16 GB` GDDR6,
 | **Official `NVFP4+MXFP8`** *(Blackwell / 32 GB+ rec.)* | `20.16 GB` | `2.62x` | — | — | *OOM on 16 GB* | — |
 | **`PRIME-Quant maxcomp`** *(all 24 MoE `P2_G32`)* | **`8.83 GB`** *(100% GPU)* | **`5.98x`** | `0.1138` *(PPL `2.2143`)* | `91.35%` / `95.39%` / `96.90%` | **`56.23 tok/s`** (`4K`) | Fits 12 GB GPUs |
 | **`PRIME-Quant loop_top8`** *(16 MoE `P2` + top-8 `P4`)* | **`10.87 GB`** *(100% GPU)* | **`4.86x`** | **`0.0542`** *(PPL `2.1542`)* | **`93.35%` / `97.50%` / `97.61%`** | **`54.22` / `48.6 tok/s`** | **`6/6` + `14/15`** *(13.8 min; `0/6` trunc @ 16K)* |
+| **`PRIME-Quant p3_loop12` + KAN (`0.75`)** ⭐ *(Part 1 fast stack)* | **`11.97 GB`** *(+7 MB KAN)* | **`4.41x`** | — | `1.324` code PPL | **`82.8 tok/s`** *(eff. SWE)* / `165 tok/s` *(spec)* | **`135/160` (`84.38%`, `0` TO)** `BBW-Local` Solo / **`29/60` final, `39/60` raw** Hard-6 Swarm |
 
 ### E. 12B Rectified-Flow Image Diffusion — `FLUX.1-schnell` + `T5-XXL` (`100%` Full `P4_0`, **Zero `BF16` Matrices**)
 - **Public HuggingFace Showcase:** [`batteryphil/FLUX.1-schnell-PRIME-Quant`](https://huggingface.co/batteryphil/FLUX.1-schnell-PRIME-Quant) *(Apache-2.0 upstream)*
@@ -302,7 +303,23 @@ Verified head-to-head on **62 strictly unseen tasks** (`20` `code_trace` `seed=2
 | **`combined_winner`** (`track_b` + `TIR`) | **`57/62` (`91.94%`)** | **`30/30` (`100.0%`)** | **`27/32` (`84.38%`)** | `7.5966` | `86.75–86.91` |
 
 ```bash
-# Live daily driver (`prime-quant/inkling-2-mini` auto-routes trace/math/code through Smart+TIR; pass smart_mode="off" for raw single-pass)
+# Live daily driver (`prime-quant/inkling-2-mini-swarm` default; pure base p3_loop12 + KAN 0.75, no native delta)
 systemctl --user restart prime-quant-server.service
 python benchmarks/bench_intelligence_campaign.py
 ```
+
+---
+
+### 9. Part 1 Lossless Speedups & Decentralized 4-Agent `SmolSwarm` (`135/160` Full-16 Solo, `39/60` Raw Hard-6 Swarm)
+
+All speedups below operate at **`0 MB` extra GPU VRAM** on a single **16 GB RX 9060 XT (ROCm 7.2)** using pure base `p3_loop12 + FastKAN 0.75` (no native delta by default):
+- **Shared byte-identical swarm prefix** across `architect`, `builder_a`, `builder_b`, `verifier` (`pipelines/inkling_swarm.py`, `--- AGENT ROLE ---` marker).
+- **8-slot LRU CPU-RAM exact KV prefix snapshot cache** (`pipelines/vault_inkling_cache.py`, synchronous `.detach().cpu().clone()` safe on ROCm & CUDA).
+- **`T=5` batched HIP-Graph speculative decoding with `KAN 0.75`** + rolling `8,192`-token cross-turn suffix corpus (`pipelines/speculative_inkling2.py`, `pipelines/chat_inkling2_p2.py`).
+
+#### `BBW-Local` (`180s` timeout, `max_tokens=4096`, separate from Unbiased Bob's private 86-task BBW)
+- **Full 16-Task Solo Greedy (`inkling_p3_minimal_greedy_fast`):** **`135/160` (`84.38%`) final & raw**, `11/16` perfect `10/10`s, **`0/16` timeouts**, `0` JSON/parse errors, `12.91m` (`774.3s`), **`82.8 tok/s`** effective, `14,441.9 MiB` peak VRAM — beats pre-speedup Solo Greedy (`125/160` final / `130/160` raw, `52.1 tok/s`, `15,976.6 MiB`) by **`+10` final / `+5` raw / `1.59×` speed / `-1,535 MiB` VRAM** and Unsloth `IQ3_XXS` Greedy (`128/160`, `43.8 tok/s`, `23.03m`) by **`+7` pts / `1.89×` speed**.
+- **Hard-6 4-Agent Swarm A/B (`--delta base` vs `--delta v1`):**
+  - **Base Swarm Fast (`--delta base`, default):** **`29/60` (`48.33%`) final, `39/60` (`65.00%`) raw** (all-time raw Hard-6 record; `3/6` TO, `58.4 tok/s`, `14,684.0 MiB`) — **`+93%` final** vs pre-speedup Base Swarm (`15/60`, `6/6` TO, `37.9 tok/s`) and **`+12` final / `+7` raw** vs `S2v1 Swarm Fast` (`17/60` final / `32/60` raw, `4/6` TO, `63.4 tok/s`). Ties Unsloth Greedy Hard-6 (`29/60`) even with `-15` TO penalty.
+- **Public HF repos synced to pure base `p3_loop12 + KAN 0.75`:** [`batteryphil/Inkling-2-Mini-Swarm-PRIME-Quant`](https://huggingface.co/batteryphil/Inkling-2-Mini-Swarm-PRIME-Quant) and [`batteryphil/Inkling-2-Mini-PRIME-Quant`](https://huggingface.co/batteryphil/Inkling-2-Mini-PRIME-Quant).
+- **Negative experiments logged cleanly (disabled by default):** Naive serial LoopSpec (`P1→T=5`, `pipelines/probe_loopspec.py`) lost (`0.56×–0.79×`); EAGLE-3 v1 (`10.43M` / `20.9 MB`, `pipelines/inkling_eagle3.py`, opt-in `--eagle-drafter`) ran `0.44×–0.70×` slower live due to `9.62 ms` eager `draft_k4`.

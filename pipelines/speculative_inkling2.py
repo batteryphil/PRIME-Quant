@@ -312,6 +312,8 @@ class VerifyScratchBuffers:
         self.v_start_pos = torch.zeros((1,), device=self.device, dtype=torch.long)
         self.c_n_acc = torch.ones((1,), device=self.device, dtype=torch.int32)
         self.c_write_slot = torch.zeros((1,), device=self.device, dtype=torch.int32)
+        # Last verified target final hidden states `[M, H]` for EAGLE-3 draft KV grounding
+        self.h_final_out = torch.zeros((self.M, self.H), device=self.device, dtype=dtype)
 
 
 def _fast_decoder_layer_verify_t5(
@@ -613,6 +615,9 @@ def fast_model_verify_t5(
         prev_bs = bs_cur[:, num_pre + 1 :, :]
         prev_s = s_cur - (num_pre + 1)
         prev_h = hidden_states
+        _kb = getattr(lm_mod, "_active_kan_bridge", None)
+        if _kb is not None:
+            prev_h = _kb.step(prev_h, loop_idx)
 
         bs_next = scratch.bs_b if (bs_cur is scratch.bs_a) else scratch.bs_a
         if loop_idx == 1 and num_pre > 0:
@@ -645,6 +650,7 @@ def fast_model_verify_t5(
         bs_cur, hidden_states, lm_mod.final_input.query, s_cur,
         ln_w=lm_mod.norm.weight, eps_ln=lm_mod.norm.variance_epsilon, shared_ln_w=True,
     )[0]
+    scratch.h_final_out.copy_(h_final)
     lm = model.lm_head
     return hip_ext.gemm_p4_t5_sd4(h_final, lm.q_pack, lm.d_f16, lm.bias, float(model.logit_softcap.softcap), True)
 

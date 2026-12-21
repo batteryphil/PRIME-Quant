@@ -193,6 +193,10 @@ def call_distill(
     allow_fast_fallback: Optional[bool] = None,
     savings_mode: str = "compress",
     smart_mode: Optional[str] = None,
+    swarm_agents: Optional[int] = None,
+    swarm_max_rounds: Optional[int] = None,
+    swarm_timeout: Optional[float] = None,
+    swarm_workspace: Optional[str] = None,
 ) -> Dict[str, Any]:
     ensure_daemon_running()
     payload: Dict[str, Any] = {
@@ -209,6 +213,14 @@ def call_distill(
     }
     if smart_mode is not None:
         payload["smart_mode"] = smart_mode
+    if swarm_agents is not None:
+        payload["swarm_agents"] = int(swarm_agents)
+    if swarm_max_rounds is not None:
+        payload["swarm_max_rounds"] = int(swarm_max_rounds)
+    if swarm_timeout is not None:
+        payload["swarm_timeout"] = float(swarm_timeout)
+    if swarm_workspace:
+        payload["swarm_workspace"] = str(swarm_workspace)
     if allow_fast_fallback is not None:
         payload["allow_fast_fallback"] = bool(allow_fast_fallback)
     if use_rag not in (False, None, ""):
@@ -216,11 +228,16 @@ def call_distill(
         payload["rag_top_k"] = int(rag_top_k)
         if rag_query:
             payload["rag_query"] = rag_query
+    is_swarm_call = (
+        str(smart_mode or "").strip().lower() == "swarm"
+        or "swarm" in str(model or "").lower()
+    )
+    req_timeout = 600.0 if is_swarm_call else 300.0
     code, res = _http_json(
         "POST",
         "/distill",
         payload,
-        timeout=300.0,
+        timeout=req_timeout,
     )
     if code != 200:
         detail = res.get("detail") or res.get("error") or f"HTTP {code}"
@@ -1220,7 +1237,9 @@ def tool_local_ask(args: Dict[str, Any]) -> str:
     reasoning_effort = str(args.get("reasoning_effort", "low"))
     temperature = float(args.get("temperature", 0.0))
     model = args.get("model")
-    smart_mode = args.get("smart_mode", "auto")
+    smart_mode = str(args.get("smart_mode", "auto") or "auto").strip().lower()
+    if not model and smart_mode in ("auto", "swarm"):
+        model = "prime-quant/inkling-2-mini-swarm"
     use_rag = args.get("use_rag", "auto")
     rag_top_k = int(args.get("rag_top_k", 6))
     rag_query = args.get("rag_query")
@@ -1239,7 +1258,57 @@ def tool_local_ask(args: Dict[str, Any]) -> str:
         savings_mode="draft",
         smart_mode=smart_mode,
     )
-    return res["answer"] + _footer(res, len(prompt), mode="draft")
+    sw = res.get("swarm")
+    sw_note = ""
+    if isinstance(sw, dict):
+        sw_note = (
+            f"\n[swarm: {sw.get('agents', 4)} agents | {sw.get('domain', 'reasoning')} | "
+            f"R{sw.get('rounds', 0)} | turns={sw.get('total_turns', 0)} | "
+            f"tools={sw.get('tool_calls_total', 0)} | board={sw.get('board_messages', 0)} | "
+            f"{sw.get('wall_sec', 0)}s]"
+        )
+    return res["answer"] + sw_note + _footer(res, len(prompt), mode="draft")
+
+
+def tool_local_swarm(args: Dict[str, Any]) -> str:
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("prompt is required")
+    workspace_dir = str(args.get("workspace_dir") or "").strip() or None
+    agents = max(1, min(4, int(args.get("agents", 4))))
+    max_rounds = max(1, int(args.get("max_rounds", 4)))
+    timeout_sec = float(args.get("timeout_sec", 0.0))
+    use_rag = args.get("use_rag", "auto")
+    rag_top_k = int(args.get("rag_top_k", 6))
+    rag_query = args.get("rag_query")
+    max_output_tokens = int(args.get("max_output_tokens", 2048))
+
+    res = call_distill(
+        "",
+        prompt,
+        max_output_tokens=max_output_tokens,
+        reasoning_effort="minimal",
+        temperature=0.0,
+        max_thinking_tokens=1024,
+        model="prime-quant/inkling-2-mini-swarm",
+        use_rag=use_rag,
+        rag_top_k=rag_top_k,
+        rag_query=rag_query,
+        savings_mode="chat_offload",
+        smart_mode="swarm",
+        swarm_agents=agents,
+        swarm_max_rounds=max_rounds,
+        swarm_timeout=timeout_sec,
+        swarm_workspace=workspace_dir,
+    )
+    sw = res.get("swarm") or {}
+    sw_note = (
+        f"\n[swarm: {sw.get('agents', agents)} agents | {sw.get('domain', 'reasoning')} | "
+        f"completed={sw.get('completed', False)} | R{sw.get('rounds', 0)} | "
+        f"turns={sw.get('total_turns', 0)} | tools={sw.get('tool_calls_total', 0)} | "
+        f"board={sw.get('board_messages', 0)} | {sw.get('wall_sec', 0)}s]"
+    )
+    return (res.get("answer") or "") + sw_note + _footer(res, len(prompt), mode="draft")
 
 
 def tool_local_gpu_status(_args: Dict[str, Any]) -> str:
@@ -1716,13 +1785,13 @@ TOOLS: List[Dict[str, Any]] = [
                 "temperature": {"type": "number", "default": 0.0},
                 "model": {
                     "type": "string",
-                    "description": "Optional alias: 'prime-quant/inkling-2-mini' (p3_loop12 Smart+TIR default), 'prime-quant/inkling-2-mini-tir', 'prime-quant/inkling-2-mini-rag', or 'prime-quant/nanbeige-3b'.",
+                    "description": "Optional alias: defaults to 'prime-quant/inkling-2-mini-swarm' (4-agent SmolSwarm off 1 GPU copy) when smart_mode is 'auto'/'swarm'. Pass 'prime-quant/inkling-2-mini' (solo Smart+TIR), 'prime-quant/inkling-2-mini-tir', 'prime-quant/inkling-2-mini-rag', or 'prime-quant/nanbeige-3b' for single-agent mode.",
                 },
                 "smart_mode": {
                     "type": "string",
-                    "enum": ["auto", "tir", "code", "math", "reasoning", "chat", "off"],
+                    "enum": ["auto", "swarm", "tir", "code", "math", "reasoning", "chat", "off"],
                     "default": "auto",
-                    "description": "SmartEngine+InterleavedTIR routing mode (default 'auto' verifies coding, math, tracing, and systems logic in sandbox; pass 'off' for raw single-pass).",
+                    "description": "Routing mode (default 'auto' uses 4-agent SmolSwarm when model is omitted; pass 'off' or explicit solo model for fast single-pass).",
                 },
                 "use_rag": {
                     "type": "string",
@@ -1732,6 +1801,33 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "rag_top_k": {"type": "integer", "default": 6},
                 "rag_query": {"type": "string", "description": "Optional override query for cross-conversation memory lookup."},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "local_swarm",
+        "description": (
+            "Run a 4-agent decentralized SmolSwarm team (architect, builder_a, builder_b, verifier) "
+            "off the single loaded local Inkling-2-Mini GPU weight copy (0 MB extra VRAM). "
+            "Supports Python verification sandbox (default) or path-jailed workspace coding via workspace_dir."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Task or coding objective for the 4-agent swarm."},
+                "workspace_dir": {"type": "string", "description": "Optional directory path to enable path-jailed workspace tools."},
+                "agents": {"type": "integer", "default": 4},
+                "max_rounds": {"type": "integer", "default": 4},
+                "timeout_sec": {"type": "number", "default": 0.0, "description": "Per-task timeout in seconds (0 = no timeout)."},
+                "max_output_tokens": {"type": "integer", "default": 2048},
+                "use_rag": {
+                    "type": "string",
+                    "enum": ["auto", "true", "false"],
+                    "default": "auto",
+                },
+                "rag_top_k": {"type": "integer", "default": 6},
+                "rag_query": {"type": "string"},
             },
             "required": ["prompt"],
         },
@@ -1803,6 +1899,7 @@ TOOL_HANDLERS = {
     "local_draft_code": tool_local_draft_code,
     "local_extract_json": tool_local_extract_json,
     "local_ask": tool_local_ask,
+    "local_swarm": tool_local_swarm,
     "local_gpu_status": tool_local_gpu_status,
     "local_release_gpu": tool_local_release_gpu,
     "local_review_diff": tool_local_review_diff,

@@ -1145,3 +1145,158 @@ class VaultInklingCache:
         self.n_valid_gpu.fill_(n_val)
         self.seen_tokens += 1
 
+    @torch.no_grad()
+    def snapshot_exact_to_cpu(self) -> Optional[Dict[str, Any]]:
+        """Snapshot exact (non-evicted) KV + conv + EMA state into CPU RAM (0 MB extra GPU VRAM)."""
+        if (
+            self.seen_tokens <= 0
+            or self.n_valid_global != self.seen_tokens
+            or self.seen_tokens > self.global_budget
+        ):
+            return None
+        layers_snap: List[Dict[str, Any]] = []
+        for lyr in self.layers:
+            if lyr.is_sliding:
+                keep = min(self.seen_tokens, self.sliding_window)
+                k_cpu = lyr.keys[:, :, :keep, :].detach().cpu().clone()
+                v_cpu = lyr.values[:, :, :keep, :].detach().cpu().clone()
+                ks_cpu = (
+                    lyr.k_scales[:, :, :keep].detach().cpu().clone()
+                    if (self.kv_has_scales and lyr.k_scales is not None)
+                    else None
+                )
+                vs_cpu = (
+                    lyr.v_scales[:, :, :keep].detach().cpu().clone()
+                    if (self.kv_has_scales and lyr.v_scales is not None)
+                    else None
+                )
+            else:
+                keep = self.n_valid_global
+                k_cpu = lyr.keys[:, :, :keep, :].detach().cpu().clone()
+                v_cpu = lyr.values[:, :, :keep, :].detach().cpu().clone()
+                ks_cpu = (
+                    lyr.k_scales[:, :, :keep].detach().cpu().clone()
+                    if (self.kv_has_scales and lyr.k_scales is not None)
+                    else None
+                )
+                vs_cpu = (
+                    lyr.v_scales[:, :, :keep].detach().cpu().clone()
+                    if (self.kv_has_scales and lyr.v_scales is not None)
+                    else None
+                )
+            cs_cpu = {
+                si: t.detach().cpu().clone()
+                for si, t in lyr.conv_states.items()
+            }
+            layers_snap.append(
+                {
+                    "keep": keep,
+                    "keys": k_cpu,
+                    "values": v_cpu,
+                    "k_scales": ks_cpu,
+                    "v_scales": vs_cpu,
+                    "conv_states": cs_cpu,
+                    "has_previous_state": dict(lyr.has_previous_state),
+                }
+            )
+        recent_kv_cpu = {
+            cli: (
+                rk.detach().cpu().clone(),
+                rv.detach().cpu().clone(),
+                rks.detach().cpu().clone() if rks is not None else None,
+                rvs.detach().cpu().clone() if rvs is not None else None,
+            )
+            for cli, (rk, rv, rks, rvs) in self._recent_kv.items()
+        }
+        pinned_kv_cpu = {
+            cli: (
+                pk.detach().cpu().clone(),
+                pv.detach().cpu().clone(),
+                pks.detach().cpu().clone() if pks is not None else None,
+                pvs.detach().cpu().clone() if pvs is not None else None,
+            )
+            for cli, (pk, pv, pks, pvs) in self._pinned_kv.items()
+        }
+        ema_cpu = self._ema_vec.detach().cpu().clone()
+        return {
+            "kv_quant": self.kv_quant,
+            "csa_topk_tiles": self.csa_topk_tiles,
+            "sliding_window": self.sliding_window,
+            "pin_prefix": self.pin_prefix,
+            "seen_tokens": int(self.seen_tokens),
+            "n_valid_global": int(self.n_valid_global),
+            "slot_pos_host": list(self.slot_pos_host),
+            "has_vault_bias": bool(self.has_vault_bias),
+            "ema_ready": bool(self._ema_ready),
+            "ema_vec": ema_cpu,
+            "pinned_len": int(self._pinned_len),
+            "pinned_kv": pinned_kv_cpu,
+            "recent_tokens": list(self._recent_tokens),
+            "recent_kv": recent_kv_cpu,
+            "layers": layers_snap,
+        }
+
+    @torch.no_grad()
+    def restore_exact_from_cpu(self, snap: Dict[str, Any]) -> None:
+        """Restore an exact CPU-RAM snapshot into this GPU cache buffer (100% bit-exact)."""
+        assert snap["kv_quant"] == self.kv_quant
+        assert snap["sliding_window"] == self.sliding_window
+        nv = int(snap["n_valid_global"])
+        assert nv <= self.max_global_slots
+        for lyr, ls in zip(self.layers, snap["layers"]):
+            keep = int(ls["keep"])
+            lyr.keys[:, :, :keep, :].copy_(ls["keys"].to(self.device))
+            lyr.values[:, :, :keep, :].copy_(ls["values"].to(self.device))
+            if self.kv_has_scales:
+                if ls["k_scales"] is not None and lyr.k_scales is not None:
+                    lyr.k_scales[:, :, :keep].copy_(ls["k_scales"].to(self.device))
+                if ls["v_scales"] is not None and lyr.v_scales is not None:
+                    lyr.v_scales[:, :, :keep].copy_(ls["v_scales"].to(self.device))
+            lyr.conv_states.clear()
+            for si, t_cpu in ls["conv_states"].items():
+                lyr.conv_states[si] = t_cpu.to(self.device).clone()
+            lyr.has_previous_state = dict(ls["has_previous_state"])
+            lyr.record_past = False
+
+        self.seen_tokens = int(snap["seen_tokens"])
+        self.n_valid_global = nv
+        self.slot_pos_host = list(snap["slot_pos_host"])
+        self.slot_pos_gpu[:nv].copy_(
+            torch.tensor(self.slot_pos_host[:nv], device=self.device, dtype=torch.int32)
+        )
+        if nv < self.max_global_slots:
+            self.slot_pos_gpu[nv:].fill_(-1_000_000)
+        self.vault_bias_gpu.zero_()
+        self.n_valid_gpu.fill_(nv)
+        self.write_slot_gpu.fill_(nv)
+        self.has_vault_bias = bool(snap["has_vault_bias"])
+        self._ema_ready = bool(snap["ema_ready"])
+        self._ema_vec.copy_(snap["ema_vec"].to(self.device))
+        self._pinned_len = int(snap["pinned_len"])
+        self._pinned_kv = {
+            cli: (
+                pk.to(self.device).clone(),
+                pv.to(self.device).clone(),
+                pks.to(self.device).clone() if pks is not None else None,
+                pvs.to(self.device).clone() if pvs is not None else None,
+            )
+            for cli, (pk, pv, pks, pvs) in snap["pinned_kv"].items()
+        }
+        self._recent_tokens = list(snap["recent_tokens"])
+        self._recent_kv = {
+            cli: (
+                rk.to(self.device).clone(),
+                rv.to(self.device).clone(),
+                rks.to(self.device).clone() if rks is not None else None,
+                rvs.to(self.device).clone() if rvs is not None else None,
+            )
+            for cli, (rk, rv, rks, rvs) in snap["recent_kv"].items()
+        }
+        self._segments.clear()
+        self._sh_postings.clear()
+        self._sh_df.clear()
+        self._pending_global_kv.clear()
+        self._pending_attn_salience = None
+        torch.cuda.synchronize()
+
+

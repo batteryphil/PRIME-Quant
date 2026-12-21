@@ -5,9 +5,9 @@ PRIME-Quant Command Output-Overflow Wrapper
 ===========================================
 Wraps verbose shell commands (invoked automatically by Antigravity's `PreToolUse`
 hook or directly from the CLI):
-  - Fast path (`<= 80` lines AND `<= 6500` bytes): prints raw output verbatim with
+  - Fast path (`<= 100` lines AND `<= 8500` bytes): prints raw output verbatim with
     zero overhead and zero GPU usage.
-  - Overflow path (`> 80` lines OR `> 6500` bytes): writes the full raw log to
+  - Overflow path (`> 100` lines OR `> 8500` bytes): streams the full raw log to
     `/tmp/prime_quant_cmdlogs/`, distills it locally via `PRIME-Quant Inkling-2-Mini`
     on `http://127.0.0.1:8088/distill` (falling back deterministically if GPU is busy),
     appends the last 15 verbatim lines + raw log path, and exits with the exact
@@ -27,7 +27,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 SERVER_URL = os.environ.get("PRIME_QUANT_SERVER_URL", "http://127.0.0.1:8088")
 LOG_DIR = Path(os.environ.get("PRIME_QUANT_CMDLOG_DIR", "/tmp/prime_quant_cmdlogs"))
@@ -124,7 +124,8 @@ def _try_local_distill(
             "max_output_tokens": 384,
             "reasoning_effort": "minimal",
             "temperature": 0.0,
-            "max_thinking_tokens": 256,
+            "repeat_penalty": 1.05,
+            "max_thinking_tokens": 160,
             "min_answer_tokens": 192,
         }
     ).encode("utf-8")
@@ -162,26 +163,53 @@ def _deterministic_fallback(lines: List[str]) -> str:
     return "\n".join(parts)
 
 
+def _open_live_log() -> Tuple[Path, Any]:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    log_path = LOG_DIR / f"cmd_{ts}_{os.getpid()}.log"
+    try:
+        files = sorted(LOG_DIR.glob("cmd_*.log"), key=lambda p: p.stat().st_mtime)
+        for old in files[: max(0, len(files) - MAX_KEPT_LOGS + 1)]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+    fp = open(log_path, "w", encoding="utf-8", errors="replace", buffering=1)
+    return log_path, fp
+
+
 def run_wrapped_command(
     cmd: str,
     *,
-    max_lines: int = 80,
-    max_bytes: int = 6500,
+    max_lines: int = 100,
+    max_bytes: int = 8500,
     no_gpu_distill: bool = False,
     auto_start: bool = True,
 ) -> int:
-    proc = subprocess.run(
+    log_path, live_fp = _open_live_log()
+    chunks: List[str] = []
+    proc = subprocess.Popen(
         ["bash", "-c", cmd],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         errors="replace",
+        bufsize=1,
     )
-    raw = proc.stdout or ""
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            chunks.append(line)
+            live_fp.write(line)
+        proc.wait()
+    finally:
+        live_fp.close()
+
+    raw = "".join(chunks)
     lines = raw.splitlines()
     raw_bytes = len(raw.encode("utf-8", errors="replace"))
 
     if len(lines) <= max_lines and raw_bytes <= max_bytes:
+        log_path.unlink(missing_ok=True)
         if raw:
             sys.stdout.write(raw)
             if not raw.endswith("\n"):
@@ -189,7 +217,6 @@ def run_wrapped_command(
             sys.stdout.flush()
         return proc.returncode
 
-    log_path = _save_raw_log(raw)
     tail_str = "\n".join(lines[-15:])
 
     distilled = None
@@ -219,8 +246,8 @@ def main() -> None:
     grp = ap.add_mutually_exclusive_group(required=True)
     grp.add_argument("--cmd-b64", type=str, help="Base64-encoded bash command to execute")
     grp.add_argument("--cmd", type=str, help="Raw bash command string to execute")
-    ap.add_argument("--max-lines", type=int, default=int(os.environ.get("PRIME_QUANT_WRAP_MAX_LINES", "50")))
-    ap.add_argument("--max-bytes", type=int, default=int(os.environ.get("PRIME_QUANT_WRAP_MAX_BYTES", "4000")))
+    ap.add_argument("--max-lines", type=int, default=int(os.environ.get("PRIME_QUANT_WRAP_MAX_LINES", "100")))
+    ap.add_argument("--max-bytes", type=int, default=int(os.environ.get("PRIME_QUANT_WRAP_MAX_BYTES", "8500")))
     ap.add_argument("--no-gpu-distill", action="store_true")
     ap.add_argument("--no-autostart", action="store_true")
     args = ap.parse_args()

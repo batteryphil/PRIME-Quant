@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import math
+import os
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -61,6 +62,71 @@ def capture_original_inkling_ops() -> None:
 capture_original_inkling_ops()
 
 
+class _FrozenPackedExpertGroupFn(torch.autograd.Function):
+    """Apply a batch of frozen packed PRIME-Quant expert matrices without retaining unpacked weights."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x_group: torch.Tensor,
+        q_table: torch.Tensor,
+        d_table: torch.Tensor,
+        e_t: torch.Tensor,
+        cnts: Tuple[int, ...],
+        fmt: str,
+        rows: int,
+        pcols: int,
+        group_size: int,
+        in_dim: int,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(q_table, d_table, e_t)
+        ctx.cnts = cnts
+        ctx.fmt = fmt
+        ctx.rows = int(rows)
+        ctx.pcols = int(pcols)
+        ctx.group_size = int(group_size)
+        ctx.in_dim = int(in_dim)
+        g_len = len(cnts)
+        dt = x_group.dtype
+        with torch.no_grad():
+            q_b = q_table.index_select(0, e_t).reshape(g_len * ctx.rows, -1)
+            d_b = d_table.index_select(0, e_t).reshape(g_len * ctx.rows, -1)
+            w_b = _unpack_packed_2d_fast(q_b, d_b, fmt, g_len * ctx.rows, ctx.pcols, ctx.group_size, dt)
+            if ctx.pcols > ctx.in_dim:
+                w_b = w_b[:, : ctx.in_dim]
+            w_b = w_b.view(g_len, ctx.rows, ctx.in_dim)
+            chunks = []
+            s0 = 0
+            for gi, cnt in enumerate(cnts):
+                chunks.append(F.linear(x_group[s0 : s0 + cnt], w_b[gi]))
+                s0 += cnt
+            out = torch.cat(chunks, dim=0)
+            del w_b, q_b, d_b, chunks
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q_table, d_table, e_t = ctx.saved_tensors
+        cnts = ctx.cnts
+        g_len = len(cnts)
+        dt = grad_out.dtype
+        with torch.no_grad():
+            q_b = q_table.index_select(0, e_t).reshape(g_len * ctx.rows, -1)
+            d_b = d_table.index_select(0, e_t).reshape(g_len * ctx.rows, -1)
+            w_b = _unpack_packed_2d_fast(q_b, d_b, ctx.fmt, g_len * ctx.rows, ctx.pcols, ctx.group_size, dt)
+            if ctx.pcols > ctx.in_dim:
+                w_b = w_b[:, : ctx.in_dim]
+            w_b = w_b.view(g_len, ctx.rows, ctx.in_dim)
+            gx_chunks = []
+            s0 = 0
+            for gi, cnt in enumerate(cnts):
+                gx_chunks.append(torch.matmul(grad_out[s0 : s0 + cnt], w_b[gi]))
+                s0 += cnt
+            gx = torch.cat(gx_chunks, dim=0)
+            del w_b, q_b, d_b, gx_chunks
+        return gx, None, None, None, None, None, None, None, None, None
+
+
 def _autograd_moe_experts_forward(
     self: PrimeLiveMoEExperts,
     hidden_states: torch.Tensor,
@@ -72,10 +138,11 @@ def _autograd_moe_experts_forward(
     if T == 1 or not (torch.is_grad_enabled() and (hidden_states.requires_grad or top_k_weights.requires_grad)):
         return _ORIG_MOE_FWD[0](self, hidden_states, top_k_index, top_k_weights)
 
-    if T > 1024:
+    t_chunk = int(os.environ.get("INKLING_MOE_TCHUNK", "1024"))
+    if t_chunk > 0 and T > t_chunk:
         outs = [
-            _autograd_moe_experts_forward(self, hidden_states[t0 : min(t0 + 1024, T)], top_k_index[t0 : min(t0 + 1024, T)], top_k_weights[t0 : min(t0 + 1024, T)])
-            for t0 in range(0, T, 1024)
+            _autograd_moe_experts_forward(self, hidden_states[t0 : min(t0 + t_chunk, T)], top_k_index[t0 : min(t0 + t_chunk, T)], top_k_weights[t0 : min(t0 + t_chunk, T)])
+            for t0 in range(0, T, t_chunk)
         ]
         return torch.cat(outs, dim=0)
 
@@ -105,24 +172,28 @@ def _autograd_moe_experts_forward(
             active.append((e_idx, off, cnt))
             off += cnt
 
-    E_BATCH = 8
+    E_BATCH = max(1, int(os.environ.get("INKLING_MOE_EBATCH", "8")))
     gu_chunks: List[torch.Tensor] = []
     for b0 in range(0, len(active), E_BATCH):
         grp = active[b0 : b0 + E_BATCH]
-        g_len = len(grp)
         e_t = torch.tensor([g[0] for g in grp], device=hidden_states.device, dtype=torch.long)
-        with torch.no_grad():
-            gu_q_b = self.gu_q.index_select(0, e_t).reshape(g_len * self.gu_rows, -1)
-            gu_d_b = self.gu_d.index_select(0, e_t).reshape(g_len * self.gu_rows, -1)
-            w_gu_b = _unpack_packed_2d_fast(
-                gu_q_b, gu_d_b, self.fmt, g_len * self.gu_rows, self.gu_pcols, self.group_size, dt
+        grp_start = grp[0][1]
+        grp_end = grp[-1][1] + grp[-1][2]
+        cnts = tuple(g[2] for g in grp)
+        gu_chunks.append(
+            _FrozenPackedExpertGroupFn.apply(
+                x_sorted[grp_start:grp_end],
+                self.gu_q,
+                self.gu_d,
+                e_t,
+                cnts,
+                self.fmt,
+                self.gu_rows,
+                self.gu_pcols,
+                self.group_size,
+                H,
             )
-            if self.gu_pcols > H:
-                w_gu_b = w_gu_b[:, :H]
-            w_gu_b = w_gu_b.view(g_len, self.gu_rows, H)
-        for gi, (_, s0, cnt) in enumerate(grp):
-            gu_chunks.append(F.linear(x_sorted[s0 : s0 + cnt], w_gu_b[gi]))
-        del w_gu_b, gu_q_b, gu_d_b
+        )
 
     gu_sorted = torch.cat(gu_chunks, dim=0)
     del gu_chunks, x_sorted
@@ -132,20 +203,24 @@ def _autograd_moe_experts_forward(
     dn_chunks: List[torch.Tensor] = []
     for b0 in range(0, len(active), E_BATCH):
         grp = active[b0 : b0 + E_BATCH]
-        g_len = len(grp)
         e_t = torch.tensor([g[0] for g in grp], device=hidden_states.device, dtype=torch.long)
-        with torch.no_grad():
-            dn_q_b = self.dn_q.index_select(0, e_t).reshape(g_len * self.dn_rows, -1)
-            dn_d_b = self.dn_d.index_select(0, e_t).reshape(g_len * self.dn_rows, -1)
-            w_dn_b = _unpack_packed_2d_fast(
-                dn_q_b, dn_d_b, self.dn_fmt, g_len * self.dn_rows, self.dn_pcols, self.group_size, dt
+        grp_start = grp[0][1]
+        grp_end = grp[-1][1] + grp[-1][2]
+        cnts = tuple(g[2] for g in grp)
+        dn_chunks.append(
+            _FrozenPackedExpertGroupFn.apply(
+                h_mid_sorted[grp_start:grp_end],
+                self.dn_q,
+                self.dn_d,
+                e_t,
+                cnts,
+                self.dn_fmt,
+                self.dn_rows,
+                self.dn_pcols,
+                self.group_size,
+                self.intermediate_dim,
             )
-            if self.dn_pcols > self.intermediate_dim:
-                w_dn_b = w_dn_b[:, : self.intermediate_dim]
-            w_dn_b = w_dn_b.view(g_len, self.dn_rows, self.intermediate_dim)
-        for gi, (_, s0, cnt) in enumerate(grp):
-            dn_chunks.append(F.linear(h_mid_sorted[s0 : s0 + cnt], w_dn_b[gi]))
-        del w_dn_b, dn_q_b, dn_d_b
+        )
 
     out_sorted = torch.cat(dn_chunks, dim=0)
     del dn_chunks, h_mid_sorted

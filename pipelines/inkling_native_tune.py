@@ -268,6 +268,7 @@ def differentiable_native_logits(
     checkpoint_layers: bool = True,
     logits_slice: Optional[slice] = None,
     detach_pass1: bool = True,
+    detach_pass2: bool = False,
     return_hidden: bool = False,
 ) -> torch.Tensor:
     """
@@ -353,9 +354,29 @@ def differentiable_native_logits(
                 h = nh
 
         # Passes 2 & 3 (L6..L17 with recurrent MessageGates)
-        for loop_idx in range(1, int(lm.config.loop_num_passes)):
+        n_passes = int(lm.config.loop_num_passes)
+        for loop_idx in range(1, n_passes):
             prev_bs = bs[..., num_pre + 1 :, :]
             prev_h = h
+            if detach_pass2 and loop_idx < n_passes - 1:
+                with torch.no_grad():
+                    h, bs = pre_h.detach(), pre_bs.detach()
+                    for loop_layer_idx, dl in enumerate(lm.layers[loop_start:loop_end]):
+                        messages = lm.message_input(prev_bs.detach(), prev_h.detach(), loop_layer_idx)
+                        nh = dl(
+                            h, bs, messages,
+                            attention_mask=causal_mask_mapping[dl.attention_type],
+                            relative_distance=relative_distance_mapping[dl.attention_type],
+                            conv_mask=causal_mask_mapping["linear_attention"],
+                            cache=None, position_ids=position_ids,
+                        )
+                        if dl.is_block_boundary:
+                            bs = torch.cat([bs, h.unsqueeze(-2)], dim=-2)
+                        h = nh
+                h = h.detach().requires_grad_(torch.is_grad_enabled())
+                bs = bs.detach()
+                pre_h = pre_h.detach().requires_grad_(torch.is_grad_enabled())
+                continue
             h, bs = pre_h, pre_bs
             for loop_layer_idx, dl in enumerate(lm.layers[loop_start:loop_end]):
                 messages = lm.message_input(prev_bs, prev_h, loop_layer_idx)

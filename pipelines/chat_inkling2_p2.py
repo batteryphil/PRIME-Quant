@@ -91,6 +91,8 @@ TOK_END_MESSAGE = 200010
 TOK_CONTENT_INVOKE_TOOL_JSON = 200049
 
 _GRAPH_POS: List[Optional[torch.Tensor]] = [None]
+_LAST_FAST_DECODE_FN: List[Optional[Any]] = [None]
+_LAST_H_FINAL_BUF: List[Optional[torch.Tensor]] = [None]
 _PREFILL_KV_LEN: List[Optional[int]] = [None]
 _VAULT_PREFILL_MODE: List[bool] = [False]
 _USE_HIP_T1: List[bool] = [True]
@@ -1204,6 +1206,8 @@ def install_inkling2_fast_ops() -> None:
             _als = getattr(self, "_active_als_vec", None)
             if _als is not None:
                 h_final = h_final + _als.view(1, 1, -1).to(h_final.dtype)
+            if _LAST_H_FINAL_BUF[0] is not None:
+                _LAST_H_FINAL_BUF[0].copy_(h_final[0, 0])
             return mik.MoeModelOutputWithPast(last_hidden_state=h_final, cache=cache)
 
         _kb = getattr(self, "_active_kan_bridge", None)
@@ -1260,6 +1264,7 @@ def install_inkling2_fast_ops() -> None:
         )
 
     mik.Inkling2LoopTextModel.forward = fast_text_model_fwd
+    _LAST_FAST_DECODE_FN[0] = _fast_decoder_layer_decode
 
     # 10. Fused lm_head + logit_softcap -> FP32 directly during T=1 decode (kills 6 trailing elementwise kernels!)
     orig_condgen_fwd = mik.Inkling2LoopForConditionalGeneration.forward
@@ -1402,6 +1407,7 @@ class Inkling2GraphEngine:
         reuse_prefix: bool = False,
         speculative: bool = True,
         hip_kernels: bool = True,
+        eagle_drafter: Any = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -1420,8 +1426,16 @@ class Inkling2GraphEngine:
         self.reuse_prefix = bool(reuse_prefix)
         self.speculative = bool(speculative)
         self.hip_kernels = bool(hip_kernels)
+        self.eagle_drafter = eagle_drafter
+        self._h_t1_buf = torch.zeros((int(model.config.text_config.hidden_size),), device=self.device, dtype=torch.bfloat16)
         self._live_vault_cache: Optional[VaultInklingCache] = None
         self._live_token_ids: List[int] = []
+        self._cpu_prefix_bank: List[Tuple[List[int], Dict[str, Any]]] = []
+        self._cpu_prefix_max_slots: int = 8
+        self._last_prompt_ids: List[int] = []
+        self._spec_corpus_ids: List[int] = []
+        self._spec_corpus_max: int = 8192
+        self._role_marker_ids: Optional[List[int]] = None
         self._last_gen_ids: List[int] = []
         self._warmed = False
         self._warmed_vault_quant: Optional[str] = None
@@ -1437,7 +1451,6 @@ class Inkling2GraphEngine:
         lm_mod = self.model.model.language_model
         if (
             getattr(lm_mod, "_active_engram", None) is not None
-            or getattr(lm_mod, "_active_kan_bridge", None) is not None
             or getattr(lm_mod, "_active_loop_rlf", None) is not None
             or getattr(lm_mod, "_active_als_vec", None) is not None
         ):
@@ -1477,9 +1490,63 @@ class Inkling2GraphEngine:
             )
         return self._verify_scratch
 
+    def _get_role_marker_ids(self) -> List[int]:
+        if self._role_marker_ids is None:
+            try:
+                self._role_marker_ids = self.tokenizer.encode("--- AGENT ROLE ---", add_special_tokens=False)
+            except Exception:
+                self._role_marker_ids = []
+        return self._role_marker_ids
+
+    def _find_subseq_start(self, seq: List[int], pat: List[int], min_pos: int = 256) -> int:
+        plen = len(pat)
+        if plen == 0 or len(seq) < min_pos + plen:
+            return -1
+        first = pat[0]
+        limit = len(seq) - plen + 1
+        for i in range(min_pos, limit):
+            if seq[i] == first and seq[i : i + plen] == pat:
+                return i
+        return -1
+
+    def _common_prefix_len(self, a: List[int], b: List[int]) -> int:
+        n = min(len(a), len(b))
+        i = 0
+        while i < n and a[i] == b[i]:
+            i += 1
+        return i
+
+    def _save_cpu_prefix_snapshot(self, tok_ids: List[int], sc: VaultInklingCache) -> None:
+        if len(tok_ids) < 256:
+            return
+        # Skip duplicate exact-length match already in bank
+        for idx, (existing_ids, _) in enumerate(self._cpu_prefix_bank):
+            if existing_ids == tok_ids:
+                item = self._cpu_prefix_bank.pop(idx)
+                self._cpu_prefix_bank.append(item)
+                return
+        snap = sc.snapshot_exact_to_cpu()
+        if snap is None:
+            return
+        self._cpu_prefix_bank.append((list(tok_ids), snap))
+        while len(self._cpu_prefix_bank) > self._cpu_prefix_max_slots:
+            self._cpu_prefix_bank.pop(0)
+
+    def _append_spec_corpus(self, new_ids: List[int]) -> None:
+        if not new_ids:
+            return
+        # Append with a sentinel token separator so matches cannot bridge across unrelated turns
+        self._spec_corpus_ids.append(TOK_END_MESSAGE)
+        self._spec_corpus_ids.extend(new_ids)
+        if len(self._spec_corpus_ids) > self._spec_corpus_max:
+            self._spec_corpus_ids = self._spec_corpus_ids[-self._spec_corpus_max :]
+
     def reset_prefix_cache(self) -> None:
         self._live_vault_cache = None
         self._live_token_ids = []
+        self._cpu_prefix_bank.clear()
+        self._last_prompt_ids = []
+        self._spec_corpus_ids.clear()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1671,7 +1738,14 @@ class Inkling2GraphEngine:
 
         use_vault = (
             self.vault_mode == "on"
-            or (self.vault_mode == "auto" and (self.max_cache_len > 16384 or prompt_len > 4096))
+            or (
+                self.vault_mode == "auto"
+                and (
+                    self.max_cache_len > 16384
+                    or prompt_len > 4096
+                    or (self.reuse_prefix and prompt_len >= 256 and prompt_len <= self.vault_budget)
+                )
+            )
         )
         self._warmup_compile(need_vault=use_vault)
 
@@ -1716,26 +1790,85 @@ class Inkling2GraphEngine:
 
         torch.cuda.synchronize()
         t_pre = time.time()
+        eagle_h_cur: Optional[torch.Tensor] = None
         if use_vault:
             q_tail = min(192, prompt_len) if prompt_len > self.vault_budget else 0
             eff_pin = max(self.pin_prefix, min(1536, self.vault_budget // 3)) if tools else self.pin_prefix
-            can_reuse = (
+            live_ok = (
                 self.reuse_prefix
                 and self._live_vault_cache is not None
                 and self._live_vault_cache.kv_quant == self.kv_quant
                 and self._live_vault_cache.csa_topk_tiles == self.csa_topk_tiles
+                and self._live_vault_cache.pin_prefix == eff_pin
                 and len(self._live_token_ids) > 0
-                and prompt_len > len(self._live_token_ids)
                 and prompt_len <= self.vault_budget
                 and prompt_len + budget + 64 <= self._live_vault_cache.max_global_slots
                 and self._live_vault_cache.seen_tokens == len(self._live_token_ids)
                 and self._live_vault_cache.n_valid_global == self._live_vault_cache.seen_tokens
-                and prompt_ids_list[: len(self._live_token_ids)] == self._live_token_ids
             )
-            if can_reuse:
+            gpu_match_len = (
+                len(self._live_token_ids)
+                if (live_ok and prompt_len > len(self._live_token_ids) and prompt_ids_list[: len(self._live_token_ids)] == self._live_token_ids)
+                else 0
+            )
+            best_cpu_idx = -1
+            best_cpu_len = 0
+            if self.reuse_prefix and prompt_len <= self.vault_budget:
+                for idx, (s_ids, s_snap) in enumerate(self._cpu_prefix_bank):
+                    slen = len(s_ids)
+                    if (
+                        slen > best_cpu_len
+                        and slen < prompt_len
+                        and s_snap.get("kv_quant") == self.kv_quant
+                        and s_snap.get("csa_topk_tiles") == self.csa_topk_tiles
+                        and s_snap.get("pin_prefix") == eff_pin
+                        and s_snap.get("sliding_window") == self.sliding_window
+                        and prompt_ids_list[:slen] == s_ids
+                    ):
+                        best_cpu_len = slen
+                        best_cpu_idx = idx
+
+            if gpu_match_len > 0 and gpu_match_len >= best_cpu_len:
                 sc = self._live_vault_cache
-                start_offset = len(self._live_token_ids)
+                start_offset = gpu_match_len
                 reused_prefix_tokens = start_offset
+                reuse_mode_label = "exact_full_reuse_gpu"
+            elif best_cpu_idx >= 0:
+                s_ids, s_snap = self._cpu_prefix_bank.pop(best_cpu_idx)
+                self._cpu_prefix_bank.append((s_ids, s_snap))
+                dec_reserve = max(2048, min(budget + q_tail + 64, 4608))
+                if self.reuse_prefix:
+                    dec_reserve = max(dec_reserve, 4608)
+                need_slots = self.vault_budget + dec_reserve
+                if (
+                    self._live_vault_cache is not None
+                    and self._live_vault_cache.kv_quant == self.kv_quant
+                    and self._live_vault_cache.csa_topk_tiles == self.csa_topk_tiles
+                    and self._live_vault_cache.max_global_slots >= prompt_len + budget + 64
+                    and self._live_vault_cache.max_global_slots >= need_slots
+                ):
+                    sc = self._live_vault_cache
+                    sc.pin_prefix = eff_pin
+                else:
+                    self._live_vault_cache = None
+                    self._live_token_ids = []
+                    sc = VaultInklingCache(
+                        self.model.config.text_config,
+                        tokenizer=self.tokenizer,
+                        global_budget=self.vault_budget,
+                        decode_reserve=dec_reserve,
+                        sliding_window=self.sliding_window,
+                        pin_prefix=eff_pin,
+                        vault_recall=self.vault_recall,
+                        kv_quant=self.kv_quant,
+                        csa_topk_tiles=self.csa_topk_tiles,
+                        device=self.device,
+                        dtype=torch.bfloat16,
+                    )
+                sc.restore_exact_from_cpu(s_snap)
+                start_offset = best_cpu_len
+                reused_prefix_tokens = start_offset
+                reuse_mode_label = "exact_full_reuse_cpu"
             else:
                 if self._live_vault_cache is not None:
                     self._live_vault_cache = None
@@ -1757,14 +1890,29 @@ class Inkling2GraphEngine:
                     dtype=torch.bfloat16,
                 )
                 start_offset = 0
+                reuse_mode_label = "exact_full"
+
+            # Identify exact shared-prefix checkpoint boundary (e.g. swarm role split or common prefix with last turn)
+            checkpoint_len = 0
+            if self.reuse_prefix and prompt_len <= self.vault_budget:
+                marker_pos = self._find_subseq_start(prompt_ids_list, self._get_role_marker_ids(), min_pos=256)
+                if marker_pos > start_offset and marker_pos < prompt_len:
+                    checkpoint_len = marker_pos
+                elif self._last_prompt_ids:
+                    cpl = self._common_prefix_len(prompt_ids_list, self._last_prompt_ids)
+                    if cpl > max(start_offset, 255) and cpl < prompt_len:
+                        checkpoint_len = cpl
 
             body_end = prompt_len - q_tail
             chunk_sz = self.vault_chunk_size
             _VAULT_PREFILL_MODE[0] = True
             try:
                 last_h = None
-                for c0 in range(start_offset, body_end, chunk_sz):
+                c0 = start_offset
+                while c0 < body_end:
                     c1 = min(c0 + chunk_sz, body_end)
+                    if checkpoint_len > c0 and checkpoint_len < c1:
+                        c1 = checkpoint_len
                     chunk = input_ids[:, c0:c1]
                     pos_c = torch.arange(c0, c1, device=self.device, dtype=torch.long).unsqueeze(0)
                     sc.begin_chunk(c0)
@@ -1772,7 +1920,10 @@ class Inkling2GraphEngine:
                         input_ids=chunk, attention_mask=mask_none, position_ids=pos_c, cache=sc, use_cache=True
                     ).last_hidden_state
                     sc.commit_chunk(prompt_ids_list[c0:c1], h_c)
+                    if checkpoint_len > 0 and c1 == checkpoint_len:
+                        self._save_cpu_prefix_snapshot(prompt_ids_list[:c1], sc)
                     last_h = h_c[:, -1:, :]
+                    c0 = c1
                 if q_tail > 0:
                     vault_info = sc.prepare_for_decode(prompt_ids_list[body_end:])
                     chunk = input_ids[:, body_end:prompt_len]
@@ -1785,7 +1936,7 @@ class Inkling2GraphEngine:
                     last_h = h_c[:, -1:, :]
                 else:
                     vault_info = {
-                        "mode": "exact_full_reuse" if reused_prefix_tokens > 0 else "exact_full",
+                        "mode": reuse_mode_label,
                         "kv_quant": sc.kv_quant,
                         "reused_prefix": reused_prefix_tokens,
                         "matched_segs": 0,
@@ -1795,6 +1946,13 @@ class Inkling2GraphEngine:
             finally:
                 _VAULT_PREFILL_MODE[0] = False
             first_logits = self.model.logit_softcap(self.model.lm_head(last_h).float())[0, -1]
+            if self.eagle_drafter is not None and last_h is not None:
+                eagle_h_cur = last_h[0, -1].detach().clone()
+                if h_c is not None and h_c.shape[1] >= 2:
+                    t_tail = prompt_ids_list[-int(h_c.shape[1]) + 1 :]
+                    self.eagle_drafter.prefill_tail(h_c[0, :-1].detach(), t_tail)
+                else:
+                    self.eagle_drafter.reset()
         else:
             _vg = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_active_varloop_gate", None)
             _vg_mode = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_varloop_mode", "p3")
@@ -1809,7 +1967,16 @@ class Inkling2GraphEngine:
                 sc = StaticCache(config=self.model.config.text_config, max_cache_len=self.max_cache_len)
             _PREFILL_KV_LEN[0] = prompt_len
             try:
-                out = self.model(input_ids=input_ids, cache=sc, use_cache=True, logits_to_keep=1)
+                if self.eagle_drafter is not None:
+                    h_pre = self.model.model(input_ids=input_ids, cache=sc, use_cache=True).last_hidden_state
+                    eagle_h_cur = h_pre[0, -1].detach().clone()
+                    if h_pre.shape[1] >= 2:
+                        self.eagle_drafter.prefill_tail(h_pre[0, -192:-1].detach(), prompt_ids_list[-min(191, h_pre.shape[1] - 1) :])
+                    else:
+                        self.eagle_drafter.reset()
+                    out = type("_Out", (), {"logits": self.model.logit_softcap(self.model.lm_head(h_pre[:, -1:, :]).float())})()
+                else:
+                    out = self.model(input_ids=input_ids, cache=sc, use_cache=True, logits_to_keep=1)
             finally:
                 _PREFILL_KV_LEN[0] = None
             if prompt_len > self.sliding_window:
@@ -2043,6 +2210,9 @@ class Inkling2GraphEngine:
         spec_draft_accepted = 0
         spec_tokens = 0
         t1_steps = 0
+        pl_verify_calls = 0
+        use_eagle = (self.eagle_drafter is not None) and can_spec and (eagle_h_cur is not None)
+        _LAST_H_FINAL_BUF[0] = self._h_t1_buf if use_eagle else None
 
         try:
             if not _vg_no_graph:
@@ -2073,7 +2243,8 @@ class Inkling2GraphEngine:
                 g_com = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g_com):
                     commit_verify_buffers_gpu(self.model, sc, scratch, is_vault=use_vault)
-                drafter = PromptLookupDrafter(prompt_ids_list + [tok0], max_draft=4)
+                seed_ids = (self._spec_corpus_ids + [TOK_END_MESSAGE] if self._spec_corpus_ids else []) + prompt_ids_list + [tok0]
+                drafter = PromptLookupDrafter(seed_ids, max_draft=4)
                 v_inp_cpu = torch.empty((1, 5), dtype=torch.long)
 
             torch.cuda.synchronize()
@@ -2081,6 +2252,7 @@ class Inkling2GraphEngine:
             while len(gen_ids) < budget:
                 remaining = budget - len(gen_ids)
                 draft_res = None
+                draft_src = ""
                 if (
                     drafter is not None
                     and g_t5 is not None
@@ -2093,7 +2265,26 @@ class Inkling2GraphEngine:
                     and (not use_vault or sc.n_valid_global + 5 <= sc.max_global_slots)
                 ):
                     draft_res = drafter.draft()
+                    if draft_res is not None:
+                        draft_src = "pl"
+                    elif use_eagle and eagle_h_cur is not None:
+                        e_ids = self.eagle_drafter.draft_k4(eagle_h_cur, cur_tok)
+                        if e_ids is not None:
+                            draft_res = (e_ids, -1)
+                            draft_src = "eagle"
 
+                if draft_res is not None:
+                    draft_ids, matched_n = draft_res
+                    # Keep KAN thinking->answer/tool scale flips 100% bit-exact with T=1 decode
+                    if (
+                        _kb is not None
+                        and _kb_think_only
+                        and (
+                            cur_tok in (TOK_END_MESSAGE, TOK_CONTENT_TEXT)
+                            or any(d in (TOK_END_MESSAGE, TOK_CONTENT_TEXT) for d in draft_ids)
+                        )
+                    ):
+                        draft_res = None
                 if draft_res is not None:
                     draft_ids, matched_n = draft_res
                     v_inp_cpu[0, 0] = cur_tok
@@ -2143,11 +2334,20 @@ class Inkling2GraphEngine:
                         sc.seen_tokens += k_emit
                         sc.n_valid_gpu.fill_(sc.n_valid_global)
                         sc.write_slot_gpu.fill_(sc.n_valid_global)
+                    if use_eagle and eagle_h_cur is not None:
+                        self.eagle_drafter.commit_step(eagle_h_cur, cur_tok)
+                        for m_i in range(k_emit - 1):
+                            self.eagle_drafter.commit_step(scratch.h_final_out[m_i], emitted[m_i])
+                        eagle_h_cur = scratch.h_final_out[k_emit - 1].clone()
                     cur_pos += k_emit
                     cur_tok = emitted[-1]
                     g_inp.fill_(cur_tok)
                     drafter.extend(emitted)
-                    drafter.record_outcome(matched_n, eff_draft_ok)
+                    if draft_src == "pl":
+                        drafter.record_outcome(matched_n, eff_draft_ok)
+                        pl_verify_calls += 1
+                    elif draft_src == "eagle":
+                        self.eagle_drafter.record_outcome(eff_draft_ok, k_emit)
                     spec_verify_calls += 1
                     spec_draft_proposed += 4
                     spec_draft_accepted += eff_draft_ok
@@ -2178,6 +2378,9 @@ class Inkling2GraphEngine:
                             _step_logits, gen_ids, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, gen
                         )
                     stop_now = _handle_emitted_token(nxt)
+                    if use_eagle and eagle_h_cur is not None:
+                        self.eagle_drafter.commit_step(eagle_h_cur, cur_tok)
+                        eagle_h_cur = self._h_t1_buf.clone()
                     cur_pos += 1
                     cur_tok = nxt
                     g_inp.fill_(cur_tok)
@@ -2195,6 +2398,7 @@ class Inkling2GraphEngine:
             n_dec = max(1, len(gen_ids) - 1)
             tok_s = n_dec / max(dt, 1e-6)
         finally:
+            _LAST_H_FINAL_BUF[0] = None
             _set_kb_scale(_kb_base_scale)
             _GRAPH_POS[0] = None
             g_logits = None
@@ -2212,6 +2416,7 @@ class Inkling2GraphEngine:
                 and sc.n_valid_global == sc.seen_tokens
                 and sc.seen_tokens <= self.vault_budget
             ):
+                self._save_cpu_prefix_snapshot(expected_cached, sc)
                 self._live_vault_cache = sc
                 self._live_token_ids = expected_cached
             else:
@@ -2220,6 +2425,10 @@ class Inkling2GraphEngine:
                     self._live_token_ids = []
                 del sc
                 gc.collect()
+            if prompt_ids_list:
+                self._last_prompt_ids = list(prompt_ids_list)
+            if self.reuse_prefix and gen_ids:
+                self._append_spec_corpus(gen_ids)
             torch.cuda.synchronize()
 
         self._last_gen_ids = list(gen_ids)
@@ -2237,11 +2446,13 @@ class Inkling2GraphEngine:
             "speculative": {
                 "enabled": can_spec,
                 "verify_calls": spec_verify_calls,
+                "pl_verify_calls": pl_verify_calls,
                 "draft_tokens_proposed": spec_draft_proposed,
                 "draft_tokens_accepted": spec_draft_accepted,
                 "avg_tokens_per_verify": round(spec_tokens / spec_verify_calls, 2) if spec_verify_calls > 0 else 0.0,
                 "t1_steps": t1_steps,
                 "spec_tokens": spec_tokens,
+                **({"eagle3": self.eagle_drafter.stats()} if use_eagle else {}),
             },
         }
         return self.tokenizer.decode(gen_ids, skip_special_tokens=False), len(gen_ids), tok_s, prefill_ms
