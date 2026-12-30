@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 100% Full-Prime-Quant (`V3_P4_0`, Zero BF16 Linear Weights) Builder for
 `FLUX.1-schnell` (12B MMDiT) + `T5-XXL` (4.76B) — Apache-2.0

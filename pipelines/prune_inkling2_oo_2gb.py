@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Inkling-2-Mini-OO-2GB Pruner, Bare-Metal Packer & Evaluator
 ============================================================
@@ -216,12 +217,13 @@ Assistant: Check three invariants before writing CR0.PG:
 def gather_calibration_texts() -> List[str]:
     """Gather diverse coding & bare-metal OS snippets strictly from public/tooling code + synthetic specs."""
     texts: List[str] = list(_SYNTH_OS_CODING_SNIPPETS)
+    _scratch = Path.home() / ".gemini/antigravity/scratch"
     candidate_paths = [
-        "/home/phil/.gemini/antigravity/scratch/PRIME-Quant/kernels/prime_simd_cpu.h",
-        "/home/phil/.gemini/antigravity/scratch/buildbit-os/bbc.c",
-        "/home/phil/.gemini/antigravity/scratch/BioNPC/c/src/bionpc.c",
+        str(Path(__file__).resolve().parent.parent / "kernels/prime_simd_cpu.h"),
+        str(_scratch / "buildbit-os/bbc.c"),
+        str(_scratch / "BioNPC/c/src/bionpc.c"),
     ]
-    oo_src = Path("/home/phil/.gemini/antigravity/scratch/Operating-Organism/kernel-baremetal/src")
+    oo_src = _scratch / "Operating-Organism/kernel-baremetal/src"
     if oo_src.is_dir():
         for p in sorted(oo_src.glob("*.c"))[:8]:
             candidate_paths.append(str(p))

@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Specialized Fused RDNA4 (gfx1200) HIP C++ Kernels for Nanbeige4.3-3B-PRIME-VAULT.
 

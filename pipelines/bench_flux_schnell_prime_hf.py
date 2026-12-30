@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Thorough BF16 Teacher vs. 100% Full-Prime (`V3_P4_0`) Verification & Visual Proof Suite
 for `FLUX.1-schnell` (12B MMDiT + 4.8B T5-XXL, Apache-2.0) on a single 16 GB RX 9060 XT.

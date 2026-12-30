@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Batched `T = M` (`M = 5`) Speculative Verification & Exact-Commit Triton Kernels for `Inkling-2-Mini`
 =====================================================================================================

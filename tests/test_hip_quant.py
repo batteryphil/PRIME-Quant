@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """Parity & Integration Tests for Native ROCm HIP Quantization Accelerator (`prime_quant/hip_quant.py`)."""
 
 from __future__ import annotations

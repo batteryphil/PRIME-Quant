@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 PRIME-Quant `P2_V4` — 4D Gaussian Vector Quantization (`2.50 bpw`, Optional `2.31 bpw` DQ)
 ==========================================================================================

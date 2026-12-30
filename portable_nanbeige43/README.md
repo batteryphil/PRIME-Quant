@@ -1,7 +1,5 @@
 ---
-license: other
-license_name: bartsch-personal-free-5pct-commercial
-license_link: LICENSE
+license: apache-2.0
 base_model: Nanbeige/Nanbeige4.3-3B
 base_model_relation: quantized
 library_name: transformers
@@ -28,7 +26,7 @@ tags:
 
 **Run [`Nanbeige/Nanbeige4.3-3B`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B) (22 physical layers × 2 recurrent loops = 44 effective layers) in ~`2.75–3.21 GB` resident VRAM (`3.14 GB` peak through `32K` context with VAULT!) at `62.5 tok/s` pure `T=1` (`5.4×` faster than HF BF16) and `73.1–115.3 tok/s` with lossless `T=5` prompt-lookup speculative decoding (`259.7 agg tok/s` at `B=8`), with `100%` MMLU parity, `19/20 (95%)` GSM8K (with FastKAN), `10/10` cognitive traps, and a 1-command OpenAI API server.**
 
-> **Free for Personal, Hobbyist, Academic & Non-Profit Research Use** (`0%` royalty — see [LICENSE](LICENSE)). Only commercial deployments carry a 5% attributable net profit share. Upstream model weights & architecture are Apache 2.0 (see [NOTICE](NOTICE)).
+> **100% Free & Open Source ([Apache License 2.0](LICENSE))** — free for personal, academic, research, and commercial use with zero royalties. Full `PRIME-Quant` source code & kernels: [`github.com/batteryphil/PRIME-Quant`](https://github.com/batteryphil/PRIME-Quant). Upstream model weights & architecture are Apache 2.0 (see [NOTICE](NOTICE)).
 
 ---
 

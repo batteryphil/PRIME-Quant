@@ -2,7 +2,7 @@
 """
 Standalone CLI & OpenAI-compatible HTTP server for batteryphil/Nanbeige4.3-3B-PRIME-VAULT.
 Copyright (c) 2026 Philip Bartsch (@batteryphil).
-Licensed under the Bartsch Personal-Free & 5% Commercial Profit-Share License v1.0 (see LICENSE).
+Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 from __future__ import annotations
 

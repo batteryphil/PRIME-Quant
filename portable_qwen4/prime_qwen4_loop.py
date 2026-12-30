@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 # Open-Channel pure-recurrence adapter math adapted from Jason Titus (sliderforthewin/Looped-Qwen4-35B-A3B, MIT License).
 """
 Pure-Recurrence Loop Adapter (`T = 1 | 2 | 3` + optional `LoopCD-Hidden`) for Qwen4-35B-A3B

@@ -7,6 +7,7 @@ name = "prime-quant"
 version = "2.0.0"
 description = "PRIME-Quant: Prime-Harmonic Sub-4-Bit & 2-Bit Quantization, Schur-Metric Cholesky-GPTQ, Shadowless PRIMAL Healing, and Wave32/Triton Kernels for LLMs & Diffusion Transformers"
 readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 authors = [
   { name = "Philip Bartsch", email = "batteryphil@users.noreply.github.com" }

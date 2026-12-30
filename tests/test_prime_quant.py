@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """Comprehensive Test Suite for PRIME-Quant (Codebooks, Transforms, GPTQ, PRIMAL, Triton, SafeTensors, C99 AVX2)."""
 
 from __future__ import annotations

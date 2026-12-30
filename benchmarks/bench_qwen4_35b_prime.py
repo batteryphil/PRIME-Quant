@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Real Verification & Benchmark Suite for `Qwen4-35B-A3B-Abliterated-PRIME` (`P2` & `P4`)
 ======================================================================================

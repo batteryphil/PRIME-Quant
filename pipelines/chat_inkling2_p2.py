@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 PRIME-Quant Ultra-Fast HIP/CUDA-Graph Inference & Chat Runner for `Inkling-2-Mini`
 ==================================================================================
@@ -866,8 +867,10 @@ def install_inkling2_fast_ops() -> None:
                 k_scale=k_sc, v_scale=v_sc,
             )
             use_csa = is_vault and cache.csa_topk_tiles > 0
-            rec_tm = use_csa and cache.is_csa_anchor(cli)
-            use_ct = use_csa and cache.is_csa_follower(cli)
+            stride_reuse = use_csa and bool(getattr(cache, "_stride_reuse_mode", False))
+            rec_tm = use_csa and (not stride_reuse) and cache.is_csa_anchor(cli)
+            use_ct = use_csa and (stride_reuse or cache.is_csa_follower(cli))
+            ct_buf, cn_buf = cache.csa_tiles_for(cli) if use_csa else (None, None)
             if rec_tm:
                 cache.csa_tile_max_gpu.fill_(-0x7F000000)
             attn_out = inkling2_decode_attn_gqa_splitkv_triton(
@@ -880,15 +883,15 @@ def install_inkling2_fast_ops() -> None:
                 o_gate=o_gate, num_splits=8,
                 k_scale=k_sc, v_scale=v_sc,
                 tile_max=cache.csa_tile_max_gpu if rec_tm else None,
-                csa_tiles=cache.csa_active_tiles_gpu if use_ct else None,
-                csa_n_tiles=cache.csa_n_active_gpu if use_ct else None,
+                csa_tiles=ct_buf if use_ct else None,
+                csa_n_tiles=cn_buf if use_ct else None,
             )
             if rec_tm:
                 pin_t = max(1, (cache.pin_prefix + 63) // 64)
                 rec_t = max(2, (cache.recent_keep + 63) // 64)
                 csa_select_topk_tiles_gpu(
                     cache.csa_tile_max_gpu, cache.n_valid_gpu,
-                    cache.csa_active_tiles_gpu, cache.csa_n_active_gpu,
+                    ct_buf, cn_buf,
                     topk_tiles=cache.csa_topk_tiles, pin_tiles=pin_t, recent_tiles=rec_t,
                 )
 
@@ -1403,6 +1406,7 @@ class Inkling2GraphEngine:
         vault_chunk_size: int = 1024,
         kv_quant: str = "int8",
         csa_topk_tiles: int = 0,
+        kv_stride: int = 1,
         pin_prefix: int = 128,
         reuse_prefix: bool = False,
         speculative: bool = True,
@@ -1422,6 +1426,7 @@ class Inkling2GraphEngine:
         self.kv_quant = str(kv_quant).lower()
         assert self.kv_quant in ("bf16", "int8", "fp4"), f"Unsupported kv_quant={kv_quant!r}"
         self.csa_topk_tiles = int(csa_topk_tiles)
+        self.kv_stride = max(1, int(kv_stride))
         self.pin_prefix = int(pin_prefix)
         self.reuse_prefix = bool(reuse_prefix)
         self.speculative = bool(speculative)
@@ -1590,12 +1595,12 @@ class Inkling2GraphEngine:
             torch.cuda.synchronize()
             self._warmed = True
 
-        vault_key = (self.kv_quant, self.csa_topk_tiles > 0)
+        vault_key = (self.kv_quant, self.csa_topk_tiles > 0, self.kv_stride > 1)
         if need_vault and (self._warmed_vault_quant != vault_key or (can_spec and self._warmed_spec_vault_quant != self.kv_quant)):
             vc = VaultInklingCache(
                 self.model.config.text_config, tokenizer=None, global_budget=256, decode_reserve=64,
                 pin_prefix=16, recent_keep=64, vault_recall=False, kv_quant=self.kv_quant,
-                csa_topk_tiles=self.csa_topk_tiles, device=self.device,
+                csa_topk_tiles=self.csa_topk_tiles, kv_stride=self.kv_stride, device=self.device,
             )
             dummy = torch.tensor([[1, 2, 3, 4]], device=self.device, dtype=torch.long)
             pos0 = torch.arange(0, 4, device=self.device, dtype=torch.long).unsqueeze(0)
@@ -1615,7 +1620,12 @@ class Inkling2GraphEngine:
                     vc.prepare_decode_step()
                     g_pos.fill_(4 + idx_b)
                     _ = self.model(input_ids=nxt, attention_mask=mask_none, position_ids=g_pos, cache=vc, use_cache=True, logits_to_keep=1)
+                if self.csa_topk_tiles > 0 and self.kv_stride > 1:
+                    vc.has_vault_bias = False
+                    vc.set_stride_reuse_mode(True)
+                    _ = self.model(input_ids=nxt, attention_mask=mask_none, position_ids=g_pos, cache=vc, use_cache=True, logits_to_keep=1)
             finally:
+                vc.set_stride_reuse_mode(False)
                 _GRAPH_POS[0] = None
             if can_spec and self._warmed_spec_vault_quant != self.kv_quant:
                 scratch = self._get_verify_scratch()
@@ -1862,6 +1872,7 @@ class Inkling2GraphEngine:
                         vault_recall=self.vault_recall,
                         kv_quant=self.kv_quant,
                         csa_topk_tiles=self.csa_topk_tiles,
+                        kv_stride=self.kv_stride,
                         device=self.device,
                         dtype=torch.bfloat16,
                     )
@@ -1886,6 +1897,7 @@ class Inkling2GraphEngine:
                     vault_recall=self.vault_recall,
                     kv_quant=self.kv_quant,
                     csa_topk_tiles=self.csa_topk_tiles,
+                    kv_stride=self.kv_stride,
                     device=self.device,
                     dtype=torch.bfloat16,
                 )
@@ -1993,6 +2005,7 @@ class Inkling2GraphEngine:
         tok0 = self._sample_next(first_logits, [], temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, gen)
         gen_ids = [tok0]
         if tok0 == self.eos_id:
+            sc_stride_stats = sc.stride_stats() if (use_vault and isinstance(sc, VaultInklingCache)) else None
             self._last_gen_ids = list(gen_ids)
             self.last_stats = {
                 "finish_reason": "stop",
@@ -2004,7 +2017,7 @@ class Inkling2GraphEngine:
                 "loop_broken": False,
                 "budget": budget,
                 "max_cache_len": self.max_cache_len,
-                "vault": vault_info,
+                "vault": {**vault_info, **({"stride_kv": sc_stride_stats} if use_vault else {})},
                 "speculative": {"enabled": can_spec, "verify_calls": 0, "draft_tokens_proposed": 0, "draft_tokens_accepted": 0, "avg_tokens_per_verify": 0.0, "t1_steps": 0, "spec_tokens": 0},
             }
             return self.tokenizer.decode(gen_ids, skip_special_tokens=False), 1, 0.0, prefill_ms
@@ -2198,9 +2211,11 @@ class Inkling2GraphEngine:
         _vg_mode = getattr(getattr(getattr(self.model, "model", None), "language_model", None), "_varloop_mode", "p3")
         _vg_no_graph = (_vg is not None and _vg_mode in ("adaptive", "adaptive_234"))
         g: Optional[torch.cuda.CUDAGraph] = None if _vg_no_graph else torch.cuda.CUDAGraph()
+        g_reuse: Optional[torch.cuda.CUDAGraph] = None
         g_t5: Optional[torch.cuda.CUDAGraph] = None
         g_com: Optional[torch.cuda.CUDAGraph] = None
         g_logits: Optional[torch.Tensor] = None
+        g_reuse_logits: Optional[torch.Tensor] = None
         v_logits: Optional[torch.Tensor] = None
         drafter: Optional[PromptLookupDrafter] = None
         scratch: Optional[VerifyScratchBuffers] = None
@@ -2216,6 +2231,8 @@ class Inkling2GraphEngine:
 
         try:
             if not _vg_no_graph:
+                if use_vault:
+                    sc.set_stride_reuse_mode(False)
                 with torch.cuda.graph(g):
                     g_logits = self.model(
                         input_ids=g_inp,
@@ -2225,6 +2242,20 @@ class Inkling2GraphEngine:
                         use_cache=True,
                         logits_to_keep=1,
                     ).logits[:, -1:]
+                if use_vault and self.csa_topk_tiles > 0 and self.kv_stride > 1:
+                    sc.set_stride_reuse_mode(True)
+                    g_reuse = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_reuse):
+                        g_reuse_logits = self.model(
+                            input_ids=g_inp,
+                            attention_mask=mask_none,
+                            position_ids=g_pos_ids,
+                            cache=sc,
+                            use_cache=True,
+                            logits_to_keep=1,
+                        ).logits[:, -1:]
+                    sc.set_stride_reuse_mode(False)
+                    sc.reset_stride_state()
 
             if can_spec:
                 hip_ext = get_hip_rdna4_ext()
@@ -2334,6 +2365,7 @@ class Inkling2GraphEngine:
                         sc.seen_tokens += k_emit
                         sc.n_valid_gpu.fill_(sc.n_valid_global)
                         sc.write_slot_gpu.fill_(sc.n_valid_global)
+                        sc.reset_stride_state()
                     if use_eagle and eagle_h_cur is not None:
                         self.eagle_drafter.commit_step(eagle_h_cur, cur_tok)
                         for m_i in range(k_emit - 1):
@@ -2356,9 +2388,11 @@ class Inkling2GraphEngine:
                         break
                 else:
                     g_pos_ids.fill_(cur_pos)
-                    if use_vault:
-                        sc.prepare_decode_step()
-                    if g is not None:
+                    use_reuse = sc.prepare_decode_step() if use_vault else False
+                    if use_reuse and g_reuse is not None and g_reuse_logits is not None:
+                        g_reuse.replay()
+                        _step_logits = g_reuse_logits[0, 0]
+                    elif g is not None:
                         g.replay()
                         _step_logits = g_logits[0, 0]
                     else:
@@ -2402,11 +2436,13 @@ class Inkling2GraphEngine:
             _set_kb_scale(_kb_base_scale)
             _GRAPH_POS[0] = None
             g_logits = None
+            g_reuse_logits = None
             v_logits = None
-            for gr in (g_com, g_t5, g):
+            for gr in (g_com, g_t5, g_reuse, g):
                 if gr is not None:
                     gr.reset()
-            del g_com, g_t5, g
+            del g_com, g_t5, g_reuse, g
+            sc_stride_stats = sc.stride_stats() if (use_vault and isinstance(sc, VaultInklingCache)) else None
             expected_cached = prompt_ids_list + gen_ids[:-1]
             if (
                 use_vault
@@ -2442,7 +2478,7 @@ class Inkling2GraphEngine:
             "loop_broken": loop_broken,
             "budget": budget,
             "max_cache_len": self.max_cache_len,
-            "vault": vault_info,
+            "vault": {**vault_info, **({"stride_kv": sc_stride_stats} if use_vault else {})},
             "speculative": {
                 "enabled": can_spec,
                 "verify_calls": spec_verify_calls,
@@ -2469,6 +2505,12 @@ def main() -> None:
     ap.add_argument("--no-vault-recall", action="store_true", help="Strict zero-CPU-RAM O(1) VAULT mode (disables CPU segment recall archive)")
     ap.add_argument("--kv-quant", type=str, default="int8", choices=["int8", "bf16", "fp4"], help="KV cache precision for VAULT mode (int8=2x smaller, fp4=3.2x smaller E2M1)")
     ap.add_argument("--csa-topk-tiles", type=int, default=0, help="CSA2 cross-layer top-K 64-token tiles for follower global layers (0=disabled)")
+    ap.add_argument(
+        "--kv-stride",
+        type=int,
+        default=1,
+        help="StrideKV periodic tile reuse stride for VAULT+CSA2 decode (1=every step, 2=reuse on odd steps; arXiv:2612.35527)",
+    )
     ap.add_argument("--reuse-prefix", action="store_true", help="Reuse live KV prefix across monotonic multi-turn chat/agent turns")
     ap.add_argument("--reasoning-effort", type=str, default="low", help="none|minimal|low|medium|high|xhigh|max or float [0.0, 0.99]")
     ap.add_argument("--temperature", type=float, default=1.0, help="Official Inkling-2 default: 1.0 (avoid <0.6 to prevent reasoning loops)")
@@ -2516,6 +2558,7 @@ def main() -> None:
         vault_recall=not args.no_vault_recall,
         kv_quant=args.kv_quant,
         csa_topk_tiles=args.csa_topk_tiles,
+        kv_stride=args.kv_stride,
         reuse_prefix=args.reuse_prefix or args.interactive,
         speculative=not args.no_speculative,
         hip_kernels=not args.no_hip_kernels,

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Head-to-Head Unseen Benchmark: Native P=3 vs ExternalLoopRLF (Loops 1 -> 2 -> 3 -> Coda)
 ========================================================================================

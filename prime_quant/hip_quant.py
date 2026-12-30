@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Native AMDGPU HIP C++ Quantization Accelerator for PRIME-Quant (`P2_G32`, `P4_G32`, `P4_G64`, `Q2_G32`)
 ========================================================================================================

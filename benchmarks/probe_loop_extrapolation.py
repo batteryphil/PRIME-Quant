@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Zero-Shot Loop Extrapolation & Early-Exit Probe (Passes 1..6) on Inkling-2-Mini (`p3_loop12`)
 =============================================================================================

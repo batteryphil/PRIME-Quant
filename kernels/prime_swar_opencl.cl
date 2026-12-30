@@ -1,5 +1,6 @@
 /*
- * Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+ * Copyright (c) 2026 Philip Bartsch (batteryphil).
+ * Licensed under the Apache License, Version 2.0 (see LICENSE).
  *
  * PRIME-Quant AMDGPU Wave32 OpenCL Compute Primitives (`gfx1200` RDNA4 & `gfx1013` RDNA2)
  * =======================================================================================

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 PRIME-Quant Local Offload MCP Server (Stdio JSON-RPC 2.0)
 =========================================================
@@ -36,7 +37,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SERVER_SCRIPT = os.path.join(SCRIPT_DIR, "prime_quant_server.py")
 VENV_PYTHON = os.environ.get(
     "PRIME_QUANT_VENV_PYTHON",
-    "/home/phil/.gemini/antigravity/scratch/venv/bin/python",
+    str(Path.home() / ".gemini/antigravity/scratch/venv/bin/python"),
 )
 DAEMON_LOG_PATH = os.environ.get("PRIME_QUANT_DAEMON_LOG", "/tmp/prime_quant_daemon.log")
 AUTOSTART_LOCK_PATH = "/tmp/prime_quant_server_autostart.lock"
@@ -138,8 +139,8 @@ def ensure_daemon_running(wait_sec: float = 12.0) -> None:
             env = os.environ.copy()
             env["TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL"] = "1"
             env["PYTHONUNBUFFERED"] = "1"
-            env.setdefault("CONV_RAG_REPO", "/home/phil/.gemini/antigravity/scratch/conversation-rag")
-            env.setdefault("CONV_RAG_DATA_DIR", "/home/phil/.gemini/antigravity/plugin_data/conversation-rag")
+            env.setdefault("CONV_RAG_REPO", str(Path.home() / ".gemini/antigravity/scratch/conversation-rag"))
+            env.setdefault("CONV_RAG_DATA_DIR", str(Path.home() / ".gemini/antigravity/plugin_data/conversation-rag"))
             log_fp = open(DAEMON_LOG_PATH, "a", encoding="utf-8")
             try:
                 subprocess.Popen(
@@ -988,8 +989,8 @@ def tool_local_codebase_qa(args: Dict[str, Any]) -> str:
 
 
 _DRAFT_ALLOWED_ROOTS = (
-    Path("/home/phil/.gemini/antigravity/scratch").resolve(),
-    Path("/home/phil/.gemini/antigravity/brain").resolve(),
+    (Path.home() / ".gemini/antigravity/scratch").resolve(),
+    (Path.home() / ".gemini/antigravity/brain").resolve(),
     Path("/data").resolve(),
     Path("/tmp").resolve(),
 )
@@ -1042,8 +1043,9 @@ def _verify_written_file(path: Path) -> Tuple[bool, str]:
             res = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, timeout=5)
             return (res.returncode == 0), ("bash -n PASS" if res.returncode == 0 else (res.stderr or res.stdout).strip()[:300])
         if ext in (".js", ".mjs", ".cjs", ".html", ".htm"):
-            node_candidates = ["/home/phil/.nvm/versions/node/v26.7.0/bin/node", "/usr/bin/node", "/usr/local/bin/node"]
-            node_bin = next((n for n in node_candidates if os.path.exists(n)), None)
+            import shutil as _shutil
+            node_candidates = [_shutil.which("node") or "", "/usr/bin/node", "/usr/local/bin/node"]
+            node_bin = next((n for n in node_candidates if n and os.path.exists(n)), None)
             if not node_bin:
                 return True, "skipped (node not found)"
             if ext in (".js", ".mjs", ".cjs"):

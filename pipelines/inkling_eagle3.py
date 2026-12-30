@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Philip Bartsch (batteryphil).
-# Licensed under the Bartsch Personal-Free & 5% Commercial Profit-Share License v1.0 (see LICENSE).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Inkling-EAGLE-3 / LoopFlash Lossless Draft Head (~20.8 MB BF16, ~10.4M params)
 ==============================================================================

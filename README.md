@@ -2,7 +2,7 @@
 
 **Prime-Harmonic 2-Bit & 4-Bit Neural Quantization, Schur-Metric Asymmetric Cholesky-GPTQ, Shadowless `PRIMAL` Distillation, and Wave32 / Triton / SIMD Kernels for LLMs & 2D/3D Diffusion Transformers.**
 
-*Author: Philip Bartsch (`batteryphil`) — Private Research & Production Repository.*
+*Author: Philip Bartsch (`batteryphil`) — **100% Open Source (Apache-2.0)**, free for personal, academic, research, and commercial use.*
 
 ---
 
@@ -323,3 +323,9 @@ All speedups below operate at **`0 MB` extra GPU VRAM** on a single **16 GB RX 9
   - **Base Swarm Fast (`--delta base`, default):** **`29/60` (`48.33%`) final, `39/60` (`65.00%`) raw** (all-time raw Hard-6 record; `3/6` TO, `58.4 tok/s`, `14,684.0 MiB`) — **`+93%` final** vs pre-speedup Base Swarm (`15/60`, `6/6` TO, `37.9 tok/s`) and **`+12` final / `+7` raw** vs `S2v1 Swarm Fast` (`17/60` final / `32/60` raw, `4/6` TO, `63.4 tok/s`). Ties Unsloth Greedy Hard-6 (`29/60`) even with `-15` TO penalty.
 - **Public HF repos synced to pure base `p3_loop12 + KAN 0.75`:** [`batteryphil/Inkling-2-Mini-Swarm-PRIME-Quant`](https://huggingface.co/batteryphil/Inkling-2-Mini-Swarm-PRIME-Quant) and [`batteryphil/Inkling-2-Mini-PRIME-Quant`](https://huggingface.co/batteryphil/Inkling-2-Mini-PRIME-Quant).
 - **Negative experiments logged cleanly (disabled by default):** Naive serial LoopSpec (`P1→T=5`, `pipelines/probe_loopspec.py`) lost (`0.56×–0.79×`); EAGLE-3 v1 (`10.43M` / `20.9 MB`, `pipelines/inkling_eagle3.py`, opt-in `--eagle-drafter`) ran `0.44×–0.70×` slower live due to `9.62 ms` eager `draft_k4`.
+
+---
+
+## 10. License
+
+**Apache License 2.0** — 100% free and open source for everyone (personal, academic, research, and commercial use, with zero royalties or restrictions). See [`LICENSE`](LICENSE). Upstream quantized base models retain their respective upstream licenses (noted in each HuggingFace model card).

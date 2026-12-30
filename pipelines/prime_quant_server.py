@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 PRIME-Quant Single-GPU Shared Local Daemon + OpenAI-Compatible API Server
 =========================================================================
@@ -122,7 +123,7 @@ DEFAULT_EXTERNAL_VRAM_GUARD_MB = int(os.environ.get("PRIME_QUANT_EXTERNAL_VRAM_G
 WORKER_LOG_PATH = os.environ.get("PRIME_QUANT_WORKER_LOG", "/tmp/prime_quant_worker.log")
 CONV_RAG_REPO = os.environ.get(
     "CONV_RAG_REPO",
-    "/home/phil/.gemini/antigravity/scratch/conversation-rag",
+    os.path.expanduser("~/.gemini/antigravity/scratch/conversation-rag"),
 )
 
 _RAG_LOCK = threading.Lock()
@@ -742,6 +743,8 @@ def _run_worker(args: argparse.Namespace) -> None:
             vault_budget=args.vault_budget,
             vault_recall=True,
             kv_quant=args.kv_quant,
+            csa_topk_tiles=args.csa_topk_tiles,
+            kv_stride=args.kv_stride,
             reuse_prefix=(args.vault_mode != "off"),
             speculative=not args.no_speculative,
             hip_kernels=not args.no_hip_kernels,
@@ -921,6 +924,8 @@ class GPUWorkerManager:
         vault_mode: str = "auto",
         vault_budget: int = 3584,
         kv_quant: str = "int8",
+        csa_topk_tiles: int = 0,
+        kv_stride: int = 1,
         no_speculative: bool = False,
         no_hip_kernels: bool = False,
         kan_bridge: Optional[str] = "/data/prime_quant_models/inkling2_kan_bridge_reasoning.pt",
@@ -940,6 +945,8 @@ class GPUWorkerManager:
         self.vault_mode = vault_mode
         self.vault_budget = int(vault_budget)
         self.kv_quant = kv_quant
+        self.csa_topk_tiles = int(csa_topk_tiles)
+        self.kv_stride = max(1, int(kv_stride))
         self.no_speculative = bool(no_speculative)
         self.no_hip_kernels = bool(no_hip_kernels)
         self.kan_bridge = kan_bridge
@@ -1150,6 +1157,10 @@ class GPUWorkerManager:
             str(self.vault_budget),
             "--kv-quant",
             self.kv_quant,
+            "--csa-topk-tiles",
+            str(self.csa_topk_tiles),
+            "--kv-stride",
+            str(self.kv_stride),
         ]
         if self.no_speculative:
             cmd.append("--no-speculative")
@@ -2778,6 +2789,13 @@ def main() -> None:
     ap.add_argument("--vault-mode", type=str, default="auto", choices=["auto", "on", "off"])
     ap.add_argument("--vault-budget", type=int, default=3584)
     ap.add_argument("--kv-quant", type=str, default="int8", choices=["int8", "bf16"])
+    ap.add_argument("--csa-topk-tiles", type=int, default=0, help="CSA2 cross-layer top-K 64-token tiles for follower global layers (0=disabled)")
+    ap.add_argument(
+        "--kv-stride",
+        type=int,
+        default=1,
+        help="StrideKV periodic tile reuse stride for VAULT+CSA2 decode (1=every step, 2=reuse on odd steps; arXiv:2612.35527)",
+    )
     ap.add_argument("--no-speculative", action="store_true")
     ap.add_argument("--no-hip-kernels", action="store_true")
     ap.add_argument(
@@ -2808,6 +2826,8 @@ def main() -> None:
         vault_mode=args.vault_mode,
         vault_budget=args.vault_budget,
         kv_quant=args.kv_quant,
+        csa_topk_tiles=args.csa_topk_tiles,
+        kv_stride=args.kv_stride,
         no_speculative=args.no_speculative,
         no_hip_kernels=args.no_hip_kernels,
         kan_bridge=args.kan_bridge,

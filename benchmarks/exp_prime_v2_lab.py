@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 PRIME-Quant v2 R&D Lab on AMD RX 9060 XT (ROCm 7.2)
 ===================================================
@@ -30,7 +31,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
 
-REPO_ROOT = "/home/phil/.gemini/antigravity/scratch/PRIME-Quant"
+from pathlib import Path
+REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 if os.path.join(REPO_ROOT, "pipelines") not in sys.path:

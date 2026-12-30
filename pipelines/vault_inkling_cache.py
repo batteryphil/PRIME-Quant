@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 VAULT O(1) 100K+ Context Cache for `Inkling-2-Mini` (`VaultInklingCache`)
 =========================================================================
@@ -322,6 +323,7 @@ class VaultInklingCache:
         vault_recall: bool = True,
         kv_quant: str = "bf16",
         csa_topk_tiles: int = 0,
+        kv_stride: int = 1,
         device: str | torch.device = "cuda",
         dtype: torch.dtype = torch.bfloat16,
     ):
@@ -335,6 +337,7 @@ class VaultInklingCache:
         self.kv_fp4 = (self.kv_quant == "fp4")
         self.kv_has_scales = self.kv_int8 or self.kv_fp4
         self.csa_topk_tiles = int(csa_topk_tiles)
+        self.kv_stride = max(1, int(kv_stride))
         self.sliding_window = int(sliding_window)
         self.pin_prefix = int(pin_prefix)
         self.recent_keep = int(recent_keep)
@@ -373,13 +376,30 @@ class VaultInklingCache:
         self.has_vault_bias: bool = False
 
         # CSA2 cross-layer top-K tile index reuse metadata (BLOCK_N=64 tiles)
+        # Per-anchor-pair buffers enable StrideKV periodic reuse across ALL 8 global layers (arXiv:2612.35527).
         self._csa_anchors = set(self.global_layer_indices[0::2])
         self._csa_followers = set(self.global_layer_indices[1::2])
+        self._csa_pair_idx: Dict[int, int] = {cli: idx // 2 for idx, cli in enumerate(self.global_layer_indices)}
         raw_tiles = max(1, (self.max_global_slots + 63) // 64)
         self._max_csa_tiles = 1 << (raw_tiles - 1).bit_length()
+        n_csa_pairs = max(1, len(self._csa_anchors))
         self.csa_tile_max_gpu = torch.full((self._max_csa_tiles,), -0x7F000000, device=self.device, dtype=torch.int32)
-        self.csa_active_tiles_gpu = torch.arange(self._max_csa_tiles, device=self.device, dtype=torch.int32)
-        self.csa_n_active_gpu = torch.zeros((1,), device=self.device, dtype=torch.int32)
+        self.csa_pair_tiles_gpu: List[torch.Tensor] = [
+            torch.arange(self._max_csa_tiles, device=self.device, dtype=torch.int32) for _ in range(n_csa_pairs)
+        ]
+        self.csa_pair_n_active_gpu: List[torch.Tensor] = [
+            torch.zeros((1,), device=self.device, dtype=torch.int32) for _ in range(n_csa_pairs)
+        ]
+        self.csa_active_tiles_gpu = self.csa_pair_tiles_gpu[0]
+        self.csa_n_active_gpu = self.csa_pair_n_active_gpu[0]
+
+        # StrideKV periodic tile-reuse state
+        self._stride_step: int = 0
+        self._stride_has_valid_tiles: bool = False
+        self._stride_last_tail_tile: int = -1
+        self._stride_reuse_mode: bool = False
+        self.stride_retrieve_steps: int = 0
+        self.stride_reuse_steps: int = 0
 
         # Host-side bookkeeping
         self.seen_tokens: int = 0
@@ -413,7 +433,8 @@ class VaultInklingCache:
             self.slot_pos_gpu.numel() * self.slot_pos_gpu.element_size()
             + self.vault_bias_gpu.numel() * self.vault_bias_gpu.element_size()
             + self.csa_tile_max_gpu.numel() * self.csa_tile_max_gpu.element_size()
-            + self.csa_active_tiles_gpu.numel() * self.csa_active_tiles_gpu.element_size()
+            + sum(t.numel() * t.element_size() for t in self.csa_pair_tiles_gpu)
+            + sum(t.numel() * t.element_size() for t in self.csa_pair_n_active_gpu)
         )
         for lyr in self.layers:
             tot += lyr.keys.numel() * lyr.keys.element_size()
@@ -431,6 +452,29 @@ class VaultInklingCache:
 
     def is_csa_follower(self, cli: int) -> bool:
         return self.csa_topk_tiles > 0 and cli in self._csa_followers
+
+    def csa_pair_index(self, cli: int) -> int:
+        return int(self._csa_pair_idx.get(cli, 0))
+
+    def csa_tiles_for(self, cli: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        pidx = self.csa_pair_index(cli)
+        return self.csa_pair_tiles_gpu[pidx], self.csa_pair_n_active_gpu[pidx]
+
+    def set_stride_reuse_mode(self, enabled: bool) -> None:
+        self._stride_reuse_mode = bool(enabled)
+
+    def reset_stride_state(self) -> None:
+        self._stride_step = 0
+        self._stride_has_valid_tiles = False
+        self._stride_last_tail_tile = -1
+        self._stride_reuse_mode = False
+
+    def stride_stats(self) -> Dict[str, int]:
+        return {
+            "kv_stride": self.kv_stride,
+            "retrieve_steps": self.stride_retrieve_steps,
+            "reuse_steps": self.stride_reuse_steps,
+        }
 
     def cpu_archive_mb(self) -> float:
         tot = 0
@@ -1008,6 +1052,7 @@ class VaultInklingCache:
         Runs in `< 5 ms`, swaps top matching archived segments into GPU Zone 2, and activates
         sparse 1-head-per-GQA shingle resonance bias when high-confidence hits are found.
         """
+        self.reset_stride_state()
         if self.seen_tokens <= self.global_budget or not self._segments or self.tokenizer is None:
             self.has_vault_bias = False
             self.vault_bias_gpu.zero_()
@@ -1117,14 +1162,17 @@ class VaultInklingCache:
         self.n_valid_gpu.fill_(self.n_valid_global)
         self.write_slot_gpu.fill_(self.n_valid_global)
         self.seen_tokens = end
+        self.reset_stride_state()
         self._pending_global_kv.clear()
         self._pending_attn_salience = None
 
-    def prepare_decode_step(self) -> None:
+    def prepare_decode_step(self) -> bool:
         """
         Prepares GPU global pointers BEFORE a single HIP-Graph decode step so:
           - `_inkling2_qkv_prep_full_kernel` writes the current token to `write_slot`
           - `_inkling2_gqa_splitkv_stage1` attends over `0 .. n_valid - 1` INCLUDING `write_slot`!
+
+        Returns True when StrideKV periodic tile reuse is active for this step (skip anchor scoring).
         """
         if self.n_valid_global < self.max_global_slots:
             w_slot = self.n_valid_global
@@ -1144,6 +1192,28 @@ class VaultInklingCache:
         self.write_slot_gpu.fill_(w_slot)
         self.n_valid_gpu.fill_(n_val)
         self.seen_tokens += 1
+
+        block_n = 64 if self.kv_has_scales else 32
+        tail_tile = max(0, (n_val - 1) // block_n)
+        write_tile = w_slot // block_n
+        can_reuse = (
+            self.kv_stride > 1
+            and self.csa_topk_tiles > 0
+            and self._stride_has_valid_tiles
+            and tail_tile == self._stride_last_tail_tile
+            and write_tile == self._stride_last_tail_tile
+            and (self._stride_step % self.kv_stride != 0)
+        )
+        if can_reuse:
+            self._stride_reuse_mode = True
+            self.stride_reuse_steps += 1
+        else:
+            self._stride_reuse_mode = False
+            self._stride_has_valid_tiles = True
+            self._stride_last_tail_tile = tail_tile
+            self.stride_retrieve_steps += 1
+        self._stride_step += 1
+        return self._stride_reuse_mode
 
     @torch.no_grad()
     def snapshot_exact_to_cpu(self) -> Optional[Dict[str, Any]]:
@@ -1297,6 +1367,7 @@ class VaultInklingCache:
         self._sh_df.clear()
         self._pending_global_kv.clear()
         self._pending_attn_salience = None
+        self.reset_stride_state()
         torch.cuda.synchronize()
 
 

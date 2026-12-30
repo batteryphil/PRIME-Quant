@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Philip Bartsch (batteryphil). All Rights Reserved.
+# Copyright (c) 2026 Philip Bartsch (batteryphil).
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
 Two-Stage RLFVarLoopGate v2 Trainer:
   Stage 1: Focal Hard-Token Refinement on P=4 (with msg_proj) + Distilled P=2 Early-Exit Adapter + Dual Halt Calibrator
